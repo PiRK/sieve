@@ -278,6 +278,10 @@ class Wallet:
             if entry.tx.is_coinbase and (entry.height or 0) > height:
                 self._remove_tx(entry.tx)
         self.store.disconnect_blocks(height)
+        # A payment made just after the wallet's creation may be in an earlier block now
+        start = self.store.get_int("start_height")
+        if start is not None:
+            self.store.set_int("start_height", min(start, height + 1))
         self.reload()
 
     def add_unconfirmed_tx(self, tx: Transaction) -> None:
@@ -367,8 +371,9 @@ class Wallet:
 
     @property
     def tip_height(self) -> int:
-        heights = self.store.header_range()
-        return heights[1] if heights else 0
+        """The last block that was searched"""
+        blocks = self.store.recent_blocks()
+        return blocks[-1][0] if blocks else 0
 
     def _is_immature(self, coin: Coin) -> bool:
         return coin.is_coinbase and (

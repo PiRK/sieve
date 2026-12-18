@@ -1,12 +1,16 @@
 """Tests of the wallet with made-up transactions."""
 
 import itertools
+import shutil
+import sqlite3
 import stat
+from contextlib import closing
 from datetime import UTC, date, datetime
 
 import pytest
 
 from sieve import cli, secp256k1
+from sieve.chain import ChainStore
 from sieve.keys import (
     DEFAULT_ACCOUNT_PATH,
     InvalidSeedPhrase,
@@ -57,13 +61,8 @@ def wallet_state(wallet):
 
 
 def add_headers(wallet, first, count):
-    wallet.store.add_headers(
-        first,
-        [
-            BlockHeader(1, NULL_HASH, next(_counter).to_bytes(32), 0, 0, 0)
-            for _ in range(count)
-        ],
-    )
+    hashes = [next(_counter).to_bytes(32) for _ in range(count)]
+    wallet.store.add_recent_blocks(first, hashes)
 
 
 def my_script(wallet, chain=0, index=0):
@@ -112,7 +111,7 @@ def test_file(tmp_path):
     with pytest.raises(StoreError, match="no wallet"):
         Wallet.open(tmp_path / "missing")
     (tmp_path / "junk").write_bytes(b"not a database" * 100)
-    with pytest.raises(StoreError, match="not a wallet"):
+    with pytest.raises(StoreError, match="not a sieve file"):
         Wallet.open(tmp_path / "junk")
 
 
@@ -411,3 +410,57 @@ def test_seed_command(tmp_path, monkeypatch, capsys):
         sieve(f"r{i}", "restore", "--birthday", value, SIEVE_SEED_PHRASE=phrase)
         assert backup(sieve(f"r{i}", "seed")) == (phrase, value)
         assert sieve(f"r{i}", "address") == sieve("w", "address")
+
+
+def test_migration(tmp_path, monkeypatch, capsys):
+    """The first version had the headers and filters in the wallet file"""
+    path = tmp_path / "w"
+    wallet = Wallet.create(path, REGTEST, Seed(PHRASE), "pw", birthday_height=3)
+    tx = fund(wallet, 1000, height=150)
+    scripts = [script for script, *_ in wallet.store.scripts()]
+    with wallet.store.transaction():
+        wallet.store.set_int("start_height", 3)
+        wallet.store.set_scanned(scripts, 200)
+    expected = wallet_state(wallet)
+    wallet.close()
+    headers = []
+    previous = NULL_HASH
+    for height in range(201):
+        headers.append(BlockHeader(1, previous, NULL_HASH, height, 0, 0))
+        previous = headers[-1].hash
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute("DROP TABLE blocks")
+    db.execute("CREATE TABLE headers (height INTEGER PRIMARY KEY, hash, header)")
+    db.execute(
+        "CREATE TABLE filters (height INTEGER PRIMARY KEY, filter_header, filter)"
+    )
+    db.executemany(
+        "INSERT INTO headers VALUES (?, ?, ?)",
+        [(i, h.hash, h.serialize()) for i, h in enumerate(headers)],
+    )
+    db.executemany(
+        "INSERT INTO filters VALUES (?, ?, ?)",
+        [(i, bytes([i]) * 32, b"filter") for i in range(3, 201)],
+    )
+    db.execute("PRAGMA user_version = 1")
+    db.close()
+    shutil.copy(path, tmp_path / "copy")
+
+    for name in ("w", "copy"):
+        output = run_cli(monkeypatch, capsys, tmp_path / name, "balance")
+        assert "10.00 XEC" in output
+        wallet = Wallet.open(tmp_path / name)
+        assert wallet.tip_height == 200
+        assert wallet_state(wallet) == expected
+        assert tx.txid in expected[1]
+        assert wallet.store.recent_blocks() == [
+            (height, headers[height].hash) for height in range(101, 201)
+        ]
+        wallet.close()
+        with closing(ChainStore.open(cli.default_data_dir(), REGTEST)) as chain:
+            assert chain.headers(0, 300) == headers
+            assert chain.filter_range() == (3, 200)
+            assert chain.filter(7) == (b"\x07" * 32, b"filter")
+    (tmp_path / "bad").write_bytes(b"not a database" * 100)
+    with pytest.raises(SystemExit, match="not a sieve file"):
+        run_cli(monkeypatch, capsys, tmp_path / "bad", "balance")

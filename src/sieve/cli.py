@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from .chain import ChainStore
+from .database import StoreError
 from .keys import (
     COMMON_ACCOUNT_PATHS,
     DEFAULT_ACCOUNT_PATH,
@@ -22,10 +24,10 @@ from .keys import (
     Seed,
     WrongPassword,
 )
+from .migration import migrate_wallet
 from .p2p import Peer, PeerError, probe, resolve_seeds
 from .params import NETWORKS, Network
 from .serialize import hash_to_hex
-from .store import StoreError
 from .sync import NoPeers, SyncError, Synchronizer
 from .wallet import (
     DEFAULT_FEE_RATE,
@@ -46,6 +48,11 @@ MAX_RECONNECT_DELAY = 60
 
 class UsageError(Exception):
     pass
+
+
+def default_data_dir() -> Path:
+    data_home = os.environ.get("XDG_DATA_HOME")
+    return (Path(data_home) if data_home else Path.home() / ".local/share") / "sieve"
 
 
 def format_xec(sats: int) -> str:
@@ -128,6 +135,19 @@ async def connect(args: argparse.Namespace, network: Network) -> list[Peer]:
     return peers
 
 
+@asynccontextmanager
+async def open_synchronizer(
+    args: argparse.Namespace, wallet: Wallet, lock_timeout: float | None
+) -> AsyncIterator[Synchronizer]:
+    with closing(ChainStore.open(args.data_dir, wallet.network)) as chain:
+        peers = await connect(args, wallet.network)
+        synchronizer = Synchronizer(wallet, chain, peers, show_progress, lock_timeout)
+        try:
+            yield synchronizer
+        finally:
+            await synchronizer.close()
+
+
 async def update(synchronizer: Synchronizer, wallet: Wallet) -> None:
     with progress_line():
         await synchronizer.sync()
@@ -142,14 +162,12 @@ async def synced_wallet(
 ) -> AsyncIterator[tuple[Wallet, Synchronizer]]:
     """Open and sync the wallet, and lock it until the end of this context."""
     with closing(Wallet.open(args.wallet)) as wallet:
-        peers = await connect(args, wallet.network)
-        synchronizer = Synchronizer(wallet, peers, show_progress)
-        try:
-            async with wallet.exclusive(LOCK_TIMEOUT):
-                await update(synchronizer, wallet)
-                yield wallet, synchronizer
-        finally:
-            await synchronizer.close()
+        async with (
+            open_synchronizer(args, wallet, LOCK_TIMEOUT) as synchronizer,
+            wallet.exclusive(LOCK_TIMEOUT),
+        ):
+            await update(synchronizer, wallet)
+            yield wallet, synchronizer
 
 
 # Commands
@@ -266,30 +284,28 @@ def cmd_find_path(args: argparse.Namespace) -> None:
             scripts = {
                 path: first_scripts(seed.account(path), GAP_LIMIT) for path in paths
             }
-            peers = await connect(args, wallet.network)
-            synchronizer = Synchronizer(wallet, peers, show_progress)
-            try:
-                async with wallet.exclusive(LOCK_TIMEOUT):
-                    await update(synchronizer, wallet)
-                    with progress_line():
-                        counts = await synchronizer.count_payments(
-                            [script for group in scripts.values() for script in group]
-                        )
-                    used = {
-                        path: count
-                        for path, group in scripts.items()
-                        if (count := sum(counts[script] for script in group))
-                    }
-                    path = choose_path(used, wallet.account_path)
-                    if path == wallet.account_path:
-                        print(f"The wallet uses {path}")
-                        return
-                    wallet.switch_account(seed, path)
-                    print(f"The wallet now uses {path}")
-                    await update(synchronizer, wallet)
-                    print_balance(wallet)
-            finally:
-                await synchronizer.close()
+            async with (
+                open_synchronizer(args, wallet, LOCK_TIMEOUT) as synchronizer,
+                wallet.exclusive(LOCK_TIMEOUT),
+            ):
+                await update(synchronizer, wallet)
+                with progress_line():
+                    counts = await synchronizer.count_payments(
+                        [script for group in scripts.values() for script in group]
+                    )
+                used = {
+                    path: count
+                    for path, group in scripts.items()
+                    if (count := sum(counts[script] for script in group))
+                }
+                path = choose_path(used, wallet.account_path)
+                if path == wallet.account_path:
+                    print(f"The wallet uses {path}")
+                    return
+                wallet.switch_account(seed, path)
+                print(f"The wallet now uses {path}")
+                await update(synchronizer, wallet)
+                print_balance(wallet)
 
     asyncio.run(run())
 
@@ -355,19 +371,15 @@ def cmd_sync(args: argparse.Namespace) -> None:
 def cmd_watch(args: argparse.Namespace) -> None:
     async def run() -> None:
         with closing(Wallet.open(args.wallet)) as wallet:
-            peers = await connect(args, wallet.network)
-            # Those that we lose are replaced by themselves, as it is hard to find
-            # others that serve filters.
-            addresses = (
-                [parse_peer(p, wallet.network) for p in args.peer]
-                if args.peer
-                else [(p.host, p.port) for p in peers]
-            )
-            synchronizer = Synchronizer(wallet, peers, show_progress)
-            try:
+            async with open_synchronizer(args, wallet, None) as synchronizer:
+                # Those that we lose are replaced by themselves, as it is hard to find
+                # others that serve filters.
+                addresses = (
+                    [parse_peer(p, wallet.network) for p in args.peer]
+                    if args.peer
+                    else [(p.host, p.port) for p in synchronizer.peers]
+                )
                 await watch(wallet, synchronizer, addresses)
-            finally:
-                await synchronizer.close()
 
     # Interrupting it is the normal way to stop.
     with suppress(KeyboardInterrupt):
@@ -476,6 +488,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("wallet.sieve"),
         help="the wallet file (default: %(default)s)",
     )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=default_data_dir(),
+        help="where to keep the blocks shared by the wallets (default: %(default)s)",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     def add(
@@ -556,6 +574,8 @@ def main() -> None:
         format="%(levelname)s: %(message)s",
     )
     try:
+        if args.command not in ("create", "restore", "peers") and args.wallet.exists():
+            asyncio.run(migrate_wallet(args.wallet, args.data_dir, LOCK_TIMEOUT))
         args.function(args)
     except (
         InvalidSeedPhrase,

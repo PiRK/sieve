@@ -32,6 +32,9 @@ libsecp256k1 with eCash's Schnorr signatures:
 The wallet is stored in `wallet.sieve`, see `sieve --help` to change that. Without
 `--peer`, the nodes are found with the DNS seeds.
 
+The block headers and filters are in `~/.local/share/sieve`, and shared by all your
+wallets. This directory can be deleted: what is needed is downloaded again.
+
 `sieve sync` finds the new transactions and stops, while `sieve watch` stays connected
 and shows them when they are mined. Other commands can be used at the same time.
 

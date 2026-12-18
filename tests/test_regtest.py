@@ -14,15 +14,18 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from mnemonic import Mnemonic
 
+from sieve.chain import ChainStore
 from sieve.keys import DEFAULT_ACCOUNT_PATH, Seed
 from sieve.p2p import NotAvailable, Peer, PeerError, probe
-from sieve.params import REGTEST
+from sieve.params import REGTEST, Checkpoint
 from sieve.primitives import BlockHeader, Transaction, TxOutput
 from sieve.script import encode_address, p2pkh_script
 from sieve.serialize import hash256, hash_from_hex, hash_to_hex, ser_vector
@@ -140,8 +143,14 @@ def new_wallet(path, entropy=None, height=1):
     return Wallet.create(path, REGTEST, Seed(phrase), "pw", birthday_height=height)
 
 
+def open_chain(wallet):
+    """The wallets that are in the same directory share their blocks"""
+    return ChainStore.open(wallet.store.path.parent / "blocks", wallet.network)
+
+
 def run_sync(wallet, *nodes, broadcast=None, peer_class=Peer):
     """Return the number of peers that are still connected at the end"""
+    chain = open_chain(wallet)
 
     async def run():
         peers = [
@@ -150,7 +159,7 @@ def run_sync(wallet, *nodes, broadcast=None, peer_class=Peer):
         ]
         for peer in peers:
             await peer.connect()
-        synchronizer = Synchronizer(wallet, peers)
+        synchronizer = Synchronizer(wallet, chain, peers)
         try:
             await synchronizer.sync()
             if broadcast:
@@ -159,7 +168,8 @@ def run_sync(wallet, *nodes, broadcast=None, peer_class=Peer):
         finally:
             await synchronizer.close()
 
-    return asyncio.run(run())
+    with closing(chain):
+        return asyncio.run(run())
 
 
 def wait_for_mempool(node, txid):
@@ -258,19 +268,223 @@ def test_reorg(node, wallet):
     run_sync(wallet, node)
     assert wallet.balance().confirmed == 1000 * SATS
     assert wallet.balance().immature > 0
-    old_tip = wallet.store.header_range()[1]
+    old_tip = wallet.tip_height
 
     # The payment is mined again in another block, the coinbase is gone
     node.rpc("invalidateblock", block)
     node.generate(4)
     run_sync(wallet, node)
-    assert wallet.store.header_range()[1] == old_tip + 2
-    assert hash_to_hex(wallet.store.header(old_tip + 2).hash) == node.rpc(
-        "getbestblockhash"
-    )
+    height, block_hash = wallet.store.recent_blocks()[-1]
+    assert height == wallet.tip_height == old_tip + 2
+    assert hash_to_hex(block_hash) == node.rpc("getbestblockhash")
     assert wallet.balance().confirmed == 1000 * SATS
     assert wallet.balance().immature == 0
     assert len(wallet.history()) == 1
+
+
+class CountingPeer(Peer):
+    """Remembers which filters and headers were downloaded"""
+
+    filters: ClassVar[list[int]] = []
+    headers = 0
+
+    async def get_filters(self, start_height, block_hashes):
+        self.filters.extend(range(start_height, start_height + len(block_hashes)))
+        return await super().get_filters(start_height, block_hashes)
+
+    async def get_headers(self, locator):
+        headers = await super().get_headers(locator)
+        CountingPeer.headers += len(headers)
+        return headers
+
+
+@pytest.fixture
+def counter():
+    CountingPeer.filters.clear()
+    CountingPeer.headers = 0
+    return CountingPeer
+
+
+def test_shared_blocks(node, tmp_path, counter):
+    """A wallet only downloads what the others did not need"""
+    tip = node.rpc("getblockcount")
+    recent = new_wallet(tmp_path / "recent", os.urandom(16), height=tip - 4)
+    node.rpc("sendtoaddress", recent.address(), 10)
+    node.generate(1)
+    tip += 1
+    run_sync(recent, node, peer_class=counter)
+    assert counter.filters == list(range(tip - 5, tip + 1))
+    assert counter.headers == tip
+    assert recent.balance().confirmed == 10 * SATS
+
+    # This one needs older filters
+    counter.filters.clear()
+    counter.headers = 0
+    old = new_wallet(tmp_path / "old", height=2)
+    run_sync(old, node, peer_class=counter)
+    assert sorted(counter.filters) == list(range(2, tip - 5))
+    assert counter.headers == 0
+
+    # And this one needs nothing but the block
+    counter.filters.clear()
+    copy = Wallet.create(
+        tmp_path / "copy", REGTEST, recent.seed("pw"), "pw", birthday_height=1
+    )
+    run_sync(copy, node, peer_class=counter)
+    assert counter.filters == [1]
+    assert copy.balance() == recent.balance()
+
+    # The file can be deleted
+    history = recent.history()
+    (tmp_path / "blocks/regtest.chain").unlink()
+    run_sync(recent, node)
+    assert recent.history() == history
+    for wallet in (recent, old, copy):
+        wallet.close()
+
+
+@pytest.mark.parametrize("recent_blocks", [100, 2])
+def test_reorg_while_closed(node, tmp_path, monkeypatch, recent_blocks):
+    """The blocks of a wallet are replaced when another one is synced"""
+    monkeypatch.setattr("sieve.store.RECENT_BLOCKS", recent_blocks)
+    monkeypatch.setattr("sieve.sync.RECENT_BLOCKS", recent_blocks)
+    start = node.rpc("getblockcount") - 5
+    wallet = new_wallet(tmp_path / "w", os.urandom(16), height=start)
+    other = new_wallet(tmp_path / "other", os.urandom(16), height=start)
+    node.rpc("sendtoaddress", wallet.address(), 30)
+    node.generate(1)
+    node.rpc("sendtoaddress", wallet.address(), 1000)
+    (block,) = node.generate(1)
+    node.generate(2, wallet.address())
+    run_sync(wallet, node)
+    assert wallet.balance().confirmed == 1030 * SATS
+    assert wallet.balance().immature > 0
+    wallet.close()
+
+    node.rpc("invalidateblock", block)
+    node.generate(1)
+    # Their chain is longer, and the payment is in a later block
+    node.generate(4)
+    run_sync(other, node)
+    other.close()
+
+    wallet = Wallet.open(tmp_path / "w")
+    old_tip = wallet.tip_height
+    run_sync(wallet, node)
+    assert wallet.tip_height == old_tip + 2
+    assert len(wallet.store.recent_blocks()) <= recent_blocks
+    assert wallet.balance().confirmed == 1030 * SATS
+    assert wallet.balance().immature == 0
+    assert len(wallet.history()) == 2
+    for entry in wallet.history():
+        confirmed = node.rpc("gettransaction", hash_to_hex(entry.txid))
+        assert entry.height == confirmed["blockheight"]
+    wallet.close()
+
+
+def test_simultaneous_syncs(node, tmp_path):
+    wallets = [new_wallet(tmp_path / f"w{i}", os.urandom(16)) for i in range(3)]
+    for wallet in wallets:
+        node.rpc("sendtoaddress", wallet.address(), 10)
+        wallet.close()
+    node.generate(1)
+    processes = [
+        subprocess.Popen(
+            [
+                *(sys.executable, "-m", "sieve", "-w", tmp_path / f"w{i}"),
+                *("sync", f"--peer=127.0.0.1:{node.port}"),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+            env=os.environ | {"PYTHONPATH": str(Path(__file__).parents[1] / "src")},
+        )
+        for i in range(3)
+    ]
+    for process in processes:
+        assert "10.00 XEC" in process.communicate(timeout=60)[0]
+
+
+def with_checkpoints(node, *heights):
+    """Our network, with these blocks as checkpoints"""
+    return replace(
+        REGTEST,
+        checkpoints=tuple(
+            Checkpoint(h, hash_from_hex(node.rpc("getblockhash", h))) for h in heights
+        ),
+    )
+
+
+def test_old_headers(node, tmp_path, counter):
+    """The headers before the last checkpoint are only downloaded when needed"""
+    network = with_checkpoints(node, 0, 40, 80)
+    tip = node.rpc("getblockcount")
+
+    def sync(name, height, peer_class=counter):
+        counter.headers = 0
+        wallet = new_wallet(tmp_path / name, os.urandom(16), height=height)
+        wallet.network = network
+        try:
+            run_sync(wallet, node, peer_class=peer_class)
+        finally:
+            with closing(open_chain(wallet)) as chain:
+                heights = chain.header_range()
+                hashes = chain.block_hashes(*heights)
+            wallet.close()
+        assert len(hashes) == heights[1] - heights[0] + 1
+        assert hash_to_hex(hashes[0]) == node.rpc("getblockhash", heights[0])
+        return heights
+
+    assert sync("recent", 81) == (80, tip)
+    assert counter.headers == tip - 80
+
+    class OtherChainPeer(Peer):
+        """Serves old headers of another chain, which are not ours"""
+
+        async def get_headers(self, locator):
+            headers = await super().get_headers(locator)
+            if not headers or len(locator) > 1:
+                return headers
+            previous = headers[0].prev_hash
+            result = []
+            for header in headers:
+                result.append(replace(header, prev_hash=previous, time=header.time + 1))
+                previous = result[-1].hash
+            return result
+
+    with pytest.raises(SyncError, match="no usable peer"):
+        sync("lied", 50, OtherChainPeer)
+    assert sync("middle", 80) == (40, tip)
+    assert sync("old", 1) == (0, tip)
+
+
+def test_fork_before_checkpoint(node, wallet, tmp_path):
+    """A chain without the last checkpoint is refused, even if it has more work"""
+    run_sync(wallet, node)
+    tip = wallet.tip_height
+    wallet.network = with_checkpoints(node, 0, tip - 1)
+    block = node.rpc("getblockhash", tip - 1)
+    node.rpc("invalidateblock", block)
+    try:
+        node.generate(5)
+        with pytest.raises(SyncError, match="no usable peer"):
+            run_sync(wallet, node)
+        assert wallet.tip_height == tip
+        # The same when we did not know the checkpoint
+        other = new_wallet(tmp_path / "other")
+        real, other.network = wallet.network, replace(REGTEST)
+        (tmp_path / "blocks/regtest.chain").unlink()
+        run_sync(other, node)
+        assert other.tip_height == tip + 3
+        other.network = real
+        with pytest.raises(SyncError, match="no usable peer"):
+            run_sync(other, node)
+        other.close()
+    finally:
+        node.rpc("reconsiderblock", block)
+        bad = node.rpc("getblockhash", tip - 1)
+        if bad != block:
+            node.rpc("invalidateblock", bad)
+        node.generate(1)
 
 
 def test_lying_peers(node, wallet, tmp_path):
@@ -285,7 +499,8 @@ def test_lying_peers(node, wallet, tmp_path):
 
     with pytest.raises(FilterConflict, match="disagree"):
         run_sync(wallet, node, node, peer_class=HidingPeer)
-    assert wallet.store.last_filter() is None
+    with closing(open_chain(wallet)) as chain:
+        assert chain.filter_range() is None
 
     class BrokenPeer(Peer):
         """Serves filters that don't match their hashes"""
@@ -306,7 +521,8 @@ def test_lying_peers(node, wallet, tmp_path):
             headers = await super().get_headers(locator)
             return [replace(h, nonce=h.nonce ^ 1) for h in headers[:1]]
 
-    other = new_wallet(tmp_path / "other")
+    (tmp_path / "new").mkdir()
+    other = new_wallet(tmp_path / "new/other")
     with pytest.raises(SyncError, match="no usable peer"):
         run_sync(other, node, peer_class=CheatingPeer)
     other.close()

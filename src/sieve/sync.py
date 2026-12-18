@@ -12,6 +12,7 @@ invent any: transactions are only taken from blocks with a valid proof of work.
 from __future__ import annotations
 
 import asyncio
+import bisect
 import logging
 import time
 from collections import Counter
@@ -20,6 +21,7 @@ from contextlib import suppress
 from functools import partial
 from typing import TypeVar
 
+from .chain import ChainStore
 from .gcs import filter_header, match_any
 from .p2p import (
     MAX_FILTERS,
@@ -29,9 +31,11 @@ from .p2p import (
     Peer,
     PeerError,
 )
+from .params import Checkpoint
 from .pow import bits_to_target, expected_bits, work
 from .primitives import Block, BlockHeader, Transaction
 from .serialize import DeserializationError, hash256, hash_to_hex
+from .store import RECENT_BLOCKS
 from .wallet import Wallet
 
 log = logging.getLogger(__name__)
@@ -75,41 +79,51 @@ class InvalidHeader(PeerError):
 
 class Synchronizer:
     def __init__(
-        self, wallet: Wallet, peers: Sequence[Peer], progress: Progress | None = None
+        self,
+        wallet: Wallet,
+        chain: ChainStore,
+        peers: Sequence[Peer],
+        progress: Progress | None = None,
+        lock_timeout: float | None = None,
     ):
         self.peers = list(peers)
         self._wallet = wallet
         self._store = wallet.store
+        self._chain = chain
+        self._lock_timeout = lock_timeout
         self._network = wallet.network
         self._progress = progress or (lambda *_: None)
 
     async def sync(self) -> None:
-        # Ask every peer, because some can be late or on a chain with less work.
-        for peer in list(self.peers):
-            try:
-                await self._sync_headers(peer)
-            except PeerError as e:
-                await self._drop(peer, e)
-        if not self.peers:
-            raise NoPeers
-        self._init_start_height()
-        await self._sync_filters()
-        await self._scan()
+        async with self._chain.lock(self._lock_timeout):
+            await self._init_chain()
+            # Ask every peer, because some can be late or on a chain with less work.
+            for peer in list(self.peers):
+                try:
+                    await self._sync_headers(peer)
+                except PeerError as e:
+                    await self._drop(peer, e)
+            if not self.peers:
+                raise NoPeers
+            await self._get_old_headers()
+            self._follow_chain()
+            self._init_start_height()
+            await self._sync_filters()
+            await self._scan()
 
     async def count_payments(self, scripts: Sequence[bytes]) -> Counter[bytes]:
         """Search scripts that are not in the wallet, after a sync.
 
         Return the number of outputs of each one.
         """
-        start = self._store.get_int("start_height")
-        assert start is not None
-        tip = self._tip()
         counts: Counter[bytes] = Counter()
-        for first in range(start, tip + 1, MAX_FILTERS):
-            self._progress("blocks", first - start, tip - start + 1)
-            last = min(first + MAX_FILTERS - 1, tip)
-            async for _, block in self._matching_blocks(scripts, first, last):
-                counts.update(o.script for tx in block.txs for o in tx.outputs)
+        async with self._chain.lock(self._lock_timeout):
+            start, tip = self._start(), self._tip()
+            for first in range(start, tip + 1, MAX_FILTERS):
+                self._progress("blocks", first - start, tip - start + 1)
+                last = min(first + MAX_FILTERS - 1, tip)
+                async for _, block in self._matching_blocks(scripts, first, last):
+                    counts.update(o.script for tx in block.txs for o in tx.outputs)
         return Counter({script: counts[script] for script in scripts})
 
     async def wait_for_block(self) -> None:
@@ -173,27 +187,97 @@ class Synchronizer:
     # Headers
 
     def _tip(self) -> int:
-        heights = self._store.header_range()
+        heights = self._chain.header_range()
         assert heights is not None
         return heights[1]
 
+    def _first_header(self) -> int:
+        heights = self._chain.header_range()
+        assert heights is not None
+        return heights[0]
+
+    async def _init_chain(self) -> None:
+        """Start the chain at the last checkpoint.
+
+        The headers that come after it are fully checked. The ones before don't need to
+        be, because they are proved by its hash.
+        """
+        checkpoint = self._network.checkpoints[-1]
+        heights = self._chain.header_range()
+        if heights is None:
+            header = await self._ask_any(
+                partial(Peer.get_header, block_hash=checkpoint.block_hash)
+            )
+            with self._chain.transaction():
+                self._chain.add_headers(checkpoint.height, [header])
+        elif heights[0] < checkpoint.height <= heights[1] and (
+            self._chain.header(checkpoint.height).hash != checkpoint.block_hash
+        ):
+            # The checkpoint is new, and we were on another chain
+            with self._chain.transaction():
+                self._chain.disconnect_blocks(checkpoint.height - 1)
+
+    async def _get_old_headers(self) -> None:
+        """Extend the chain back to the last checkpoint before the birthday."""
+        for checkpoint in reversed(self._network.checkpoints):
+            first = self._first_header()
+            if self._is_before_birthday(first):
+                return
+            if checkpoint.height < first:
+                rows = await self._ask_any(
+                    partial(self._get_headers_between, checkpoint, first)
+                )
+                with self._chain.transaction():
+                    self._chain.add_raw_headers(checkpoint.height, rows)
+
+    async def _get_headers_between(
+        self, checkpoint: Checkpoint, end: int, peer: Peer
+    ) -> list[tuple[bytes, bytes]]:
+        """Return the headers from a checkpoint to a block that we know, excluded."""
+        header = await peer.get_header(checkpoint.block_hash)
+        rows: list[tuple[bytes, bytes]] = []
+        count = end - checkpoint.height
+        while len(rows) < count:
+            self._progress("old headers", len(rows), count)
+            batch = await peer.get_headers([header.hash])
+            if not batch:
+                raise PeerError(f"{peer} does not have all the headers")
+            for following in batch[: count - len(rows)]:
+                if following.prev_hash != header.hash:
+                    raise PeerError(f"{peer} sent headers that don't connect")
+                rows.append((header.hash, header.serialize()))
+                header = following
+        if [header.hash] != self._chain.block_hashes(end, end):
+            raise PeerError(f"{peer} sent headers that don't lead to our chain")
+        return rows
+
+    def _is_before_birthday(self, height: int) -> bool:
+        if (start := self._store.get_int("start_height")) is not None:
+            return height < start
+        if (birthday := self._store.get_int("birthday_height")) is not None:
+            return height < birthday
+        if (birthday := self._store.get_int("birthday_time")) is not None:
+            return self._chain.header(height).time < birthday - BIRTHDAY_MARGIN
+        return True
+
     async def _sync_headers(self, peer: Peer) -> None:
-        if self._store.header_range() is None:
-            await self._add_checkpoint(peer)
+        checkpoint = self._network.checkpoints[-1]
         while True:
             tip = self._tip()
             self._progress("headers", tip, max(tip, peer.start_height))
             headers = await peer.get_headers(self._locator())
             if not headers:
                 return
-            fork = self._store.height_of(headers[0].prev_hash)
+            fork = self._chain.height_of(headers[0].prev_hash)
             if fork is None:
                 raise PeerError(f"{peer} does not follow our block chain")
+            if fork < checkpoint.height <= tip:
+                raise PeerError(f"{peer} does not follow the last checkpoint")
             is_last = len(headers) < MAX_HEADERS
             if fork == tip:
                 self._check_headers(peer, fork, headers)
-                with self._store.transaction():
-                    self._store.add_headers(fork + 1, headers)
+                with self._chain.transaction():
+                    self._chain.add_headers(fork + 1, headers)
             else:
                 # Get the whole branch, to know if it has more work than ours
                 while not is_last:
@@ -207,55 +291,34 @@ class Synchronizer:
             if is_last:
                 return
 
-    async def _add_checkpoint(self, peer: Peer) -> None:
-        """Start the chain at the last checkpoint before the wallet's birthday."""
-        birthday_height = self._store.get_int("birthday_height")
-        birthday_time = self._store.get_int("birthday_time")
-        checkpoints = self._network.checkpoints
-        for checkpoint in reversed(checkpoints):
-            is_first = checkpoint == checkpoints[0]
-            if (
-                birthday_height is not None
-                and checkpoint.height >= birthday_height
-                and not is_first
-            ):
-                continue
-            header = await peer.get_header(checkpoint.block_hash)
-            if (
-                birthday_time is None
-                or header.time < birthday_time - BIRTHDAY_MARGIN
-                or is_first
-            ):
-                with self._store.transaction():
-                    self._store.add_headers(checkpoint.height, [header])
-                return
-
     def _locator(self) -> list[bytes]:
         """Hashes of our chain, from the tip and with increasing gaps."""
-        heights = self._store.header_range()
-        assert heights is not None
-        first, height = heights
+        height = self._tip()
+        first = min(height, self._network.checkpoints[-1].height)
         locator = []
         step = 1
         while height > first:
-            locator += self._store.block_hashes(height, height)
+            locator += self._chain.block_hashes(height, height)
             if len(locator) >= 10:
                 step *= 2
             height -= step
-        return locator + self._store.block_hashes(first, first)
+        return locator + self._chain.block_hashes(first, first)
 
     def _check_headers(
         self, peer: Peer, fork: int, headers: Sequence[BlockHeader]
     ) -> None:
         """Check headers that come after the block at height fork."""
-        previous = self._store.headers(fork - MEDIAN_TIME_SPAN + 1, fork)
+        previous = self._chain.headers(fork - MEDIAN_TIME_SPAN + 1, fork)
         times = [h.time for h in previous]
         parent = previous[-1]
         max_time = int(time.time()) + MAX_FUTURE_BLOCK_TIME
+        checkpoint = self._network.checkpoints[-1]
         for height, header in enumerate(headers, fork + 1):
             error = None
             if header.prev_hash != parent.hash:
                 error = "does not connect to the previous one"
+            elif height == checkpoint.height and header.hash != checkpoint.block_hash:
+                error = "is not the one of the checkpoint"
             elif header.bits != expected_bits(
                 self._network, height, parent, header.time
             ):
@@ -276,7 +339,7 @@ class Synchronizer:
             parent = header
 
     def _maybe_reorganize(self, fork: int, headers: Sequence[BlockHeader]) -> None:
-        ours = self._store.headers(fork + 1, self._tip())
+        ours = self._chain.headers(fork + 1, self._tip())
         if sum(work(h.bits) for h in headers) <= sum(work(h.bits) for h in ours):
             return
         log.warning(
@@ -285,63 +348,117 @@ class Synchronizer:
             fork,
             hash_to_hex(headers[-1].hash),
         )
-        with self._store.transaction():
-            self._wallet.disconnect_blocks(fork)
-            self._store.add_headers(fork + 1, headers)
-            start = self._store.get_int("start_height")
-            if start is not None:
-                self._store.set_int("start_height", min(start, fork + 1))
+        with self._chain.transaction():
+            self._chain.disconnect_blocks(fork)
+            self._chain.add_headers(fork + 1, headers)
+
+    def _follow_chain(self) -> None:
+        """Undo the blocks that were replaced since the wallet was last synced."""
+        blocks = self._store.recent_blocks()
+        if not blocks:
+            return
+        for height, block_hash in reversed(blocks):
+            if self._chain.block_hashes(height, height) == [block_hash]:
+                fork = height
+                break
+        else:
+            # Too many were replaced to know where the chains split
+            fork = min(self._start(), blocks[0][0]) - 1
+        if fork == blocks[-1][0]:
+            return
+        try:
+            with self._store.transaction():
+                self._wallet.disconnect_blocks(fork)
+        except BaseException:
+            self._wallet.reload()
+            raise
+
+    def _remember_blocks(self, height: int) -> None:
+        """Save the blocks on which the state of the wallet depends."""
+        blocks = self._store.recent_blocks()
+        first = max(height - RECENT_BLOCKS + 1, blocks[-1][0] + 1 if blocks else 0)
+        if first <= height:
+            first = max(first, self._first_header())
+            self._store.add_recent_blocks(
+                first, self._chain.block_hashes(first, height)
+            )
 
     # Filters
+
+    def _start(self) -> int:
+        """The first block to search"""
+        start = self._store.get_int("start_height")
+        assert start is not None
+        return start
 
     def _init_start_height(self) -> None:
         """Choose the first block to search, the first time that we sync."""
         if self._store.get_int("start_height") is not None:
             return
-        heights = self._store.header_range()
-        assert heights is not None
-        first, tip = heights
-        # The block of the checkpoint itself is before the birthday
-        start = first + 1
-        birthday_height = self._store.get_int("birthday_height")
-        birthday_time = self._store.get_int("birthday_time")
-        if birthday_height is not None:
-            start = max(start, birthday_height)
-        elif birthday_time is not None:
-            oldest = birthday_time - BIRTHDAY_MARGIN
-            while start <= tip and self._store.header(start).time < oldest:
-                start += 1
+        first, tip = self._first_header(), self._tip()
+        # There is nothing to find in the block of the first checkpoint. The times are
+        # not always increasing, but the difference is far below our margin.
+        heights = range(first + 1, tip + 1)
+        start = heights.start + bisect.bisect_left(
+            heights, True, key=lambda height: not self._is_before_birthday(height)
+        )
         with self._store.transaction():
+            self._remember_blocks(start - 1)
             self._store.set_int("start_height", start)
 
     async def _sync_filters(self) -> None:
-        start = self._store.get_int("start_height")
-        assert start is not None
-        tip = self._tip()
-        last = self._store.last_filter()
-        height, prev_header = (last[0] + 1, last[1]) if last else (start, None)
-        first = height
-        while height <= tip:
-            self._progress("filters", height - first, tip - first + 1)
-            hashes = self._store.block_hashes(
-                height, min(height + MAX_FILTERS - 1, tip)
+        """Download the filters from the birthday to the tip, if we don't have them."""
+        start, tip = self._start(), self._tip()
+        heights = self._chain.filter_range()
+        first, last = heights or (start, start - 1)
+        total = max(0, tip - last) + max(0, first - start)
+        done = 0
+        prev_header = self._chain.filter(last)[0] if heights else None
+        while last < tip:
+            self._progress("filters", done, total)
+            base, rows = await self._download_filters(
+                last + 1, min(last + MAX_FILTERS, tip)
             )
-            base, filter_hashes = await self._agreed_filter_hashes(height, hashes)
-            if prev_header is None:
-                prev_header = base
-            elif prev_header != base:
+            if prev_header not in (None, base):
                 raise FilterConflict(
-                    f"the filters before block {height} are not the ones that were "
+                    f"the filters before block {last + 1} are not the ones that were "
                     "received earlier"
                 )
-            filters = await self._get_filters(height, hashes, filter_hashes)
-            rows = []
-            for filter_, filter_hash in zip(filters, filter_hashes, strict=True):
-                prev_header = filter_header(filter_hash, prev_header)
-                rows.append((prev_header, filter_))
-            with self._store.transaction():
-                self._store.add_filters(height, rows)
-            height += len(hashes)
+            with self._chain.transaction():
+                self._chain.add_filters(last + 1, rows)
+            prev_header = rows[-1][0]
+            last += len(rows)
+            done += len(rows)
+        # Another wallet may have needed only the recent ones
+        while start < first:
+            self._progress("filters", done, total)
+            _, rows = await self._download_filters(
+                max(start, first - MAX_FILTERS), first - 1
+            )
+            header, filter_ = self._chain.filter(first)
+            if filter_header(hash256(filter_), rows[-1][0]) != header:
+                raise FilterConflict(
+                    f"the filters after block {first - 1} are not the ones that were "
+                    "received earlier"
+                )
+            first -= len(rows)
+            with self._chain.transaction():
+                self._chain.add_filters(first, rows)
+            done += len(rows)
+
+    async def _download_filters(
+        self, first: int, last: int
+    ) -> tuple[bytes, list[tuple[bytes, bytes]]]:
+        """Return the filter header before these blocks, and theirs with the filters."""
+        hashes = self._chain.block_hashes(first, last)
+        base, filter_hashes = await self._agreed_filter_hashes(first, hashes)
+        filters = await self._get_filters(first, hashes, filter_hashes)
+        rows = []
+        header = base
+        for filter_, filter_hash in zip(filters, filter_hashes, strict=True):
+            header = filter_header(filter_hash, header)
+            rows.append((header, filter_))
+        return base, rows
 
     async def _agreed_filter_hashes(
         self, height: int, hashes: Sequence[bytes]
@@ -397,9 +514,7 @@ class Synchronizer:
     # Search
 
     async def _scan(self) -> None:
-        start = self._store.get_int("start_height")
-        assert start is not None
-        tip = self._tip()
+        start, tip = self._start(), self._tip()
         while True:
             # Each address remembers how far it was searched. The ones that are added
             # when a payment is found start from the birthday, and then join the
@@ -421,9 +536,9 @@ class Synchronizer:
         self, scripts: Sequence[bytes], first: int, last: int
     ) -> AsyncIterator[tuple[int, Block]]:
         """Download the blocks of this range that may involve these scripts."""
-        rows = list(self._store.filters(first, last))
+        rows = list(self._chain.filters(first, last))
         if len(rows) != last - first + 1:
-            raise SyncError("some block filters are missing from the wallet file")
+            raise SyncError(f"some filters are missing from {self._chain.path}")
         for height, block_hash, filter_ in rows:
             try:
                 if not match_any(filter_, block_hash, scripts):
@@ -431,7 +546,7 @@ class Synchronizer:
             except DeserializationError as e:
                 # The peers agreed about this filter, so there is no better one.
                 raise FilterConflict(f"block {height} has an invalid filter") from e
-            header = self._store.header(height)
+            header = self._chain.header(height)
             yield height, await self._ask_any(partial(Peer.get_block, header=header))
 
     async def _scan_blocks(self, scripts: list[bytes], first: int, last: int) -> None:
@@ -442,6 +557,7 @@ class Synchronizer:
                 with self._store.transaction():
                     self._wallet.add_block_txs(block.txs, height)
                     self._store.set_scanned(scripts, height)
+                    self._remember_blocks(height)
             except BaseException:
                 self._wallet.reload()
                 raise
@@ -449,3 +565,4 @@ class Synchronizer:
                 return
         with self._store.transaction():
             self._store.set_scanned(scripts, last)
+            self._remember_blocks(last)
