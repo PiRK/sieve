@@ -119,6 +119,9 @@ class Store(Database):
             ((height, script) for script in scripts),
         )
 
+    def forget_scans(self) -> None:
+        self._db.execute("UPDATE scripts SET scanned_height = NULL")
+
     def delete_scripts_and_txs(self) -> None:
         self._db.execute("DELETE FROM scripts")
         self._db.execute("DELETE FROM txs")

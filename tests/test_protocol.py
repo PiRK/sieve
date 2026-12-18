@@ -162,7 +162,9 @@ def test_checkpoints_are_sorted():
         heights = [c.height for c in network.checkpoints]
         assert heights == sorted(heights)
         if network.asert_anchor:
-            assert heights[0] >= network.asert_anchor.height
+            # The headers after the last checkpoint need the ASERT difficulty
+            assert heights[-1] > network.asert_anchor.height
+        assert network.default_birthday >= network.first_height
 
 
 @pytest.mark.parametrize(

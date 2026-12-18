@@ -226,20 +226,7 @@ def cmd_restore(args: argparse.Namespace) -> None:
     network = NETWORKS[args.network]
     phrase = os.environ.get("SIEVE_SEED_PHRASE") or getpass.getpass("Seed phrase: ")
     seed = Seed.from_phrase(phrase, ask_passphrase() if args.passphrase else "")
-    birthday_time = birthday_height = None
-    first_height = network.checkpoints[0].height + 1
-    if args.birthday is None:
-        birthday_height = first_height
-    elif args.birthday.isdecimal():
-        birthday_height = int(args.birthday)
-    else:
-        try:
-            date = datetime.strptime(args.birthday, "%Y-%m-%d").replace(tzinfo=UTC)
-        except ValueError as e:
-            raise UsageError("the birthday must be a height or YYYY-MM-DD") from e
-        birthday_time = int(date.timestamp())
-    if birthday_height is not None and birthday_height < first_height:
-        raise UsageError(f"blocks before height {first_height} are not supported")
+    birthday_time, birthday_height = get_birthday(args.birthday, network)
     with closing(
         Wallet.create(
             args.wallet,
@@ -258,15 +245,74 @@ def cmd_restore(args: argparse.Namespace) -> None:
         "the\npassphrase is different. Run the find-path command to try common paths, "
         "or else the\nsync command to find the transactions."
     )
-    anchor = network.asert_anchor
-    if anchor and (
-        args.birthday is None
-        or (birthday_time is not None and birthday_time < anchor.parent_time)
-    ):
+    if birthday_height == network.default_birthday > 1:
         print(
-            f"\nWarning: the coins received before block {first_height} will not be "
-            "found, even if they\nare still there."
+            f"\nWarning: the coins received before block {birthday_height} (November "
+            "2020) will not be found,\neven if they are still there."
         )
+        if network.first_height < birthday_height:
+            print("Use the rescan command if this wallet may be older.")
+
+
+def get_birthday(text: str | None, network: Network) -> tuple[int | None, int | None]:
+    """Return the time or the height. Ask for it if it was not given."""
+    if text is not None:
+        return parse_birthday(text, network)
+    default = network.default_birthday
+    print("When was this wallet first used? Older coins will not be found.")
+    if network.first_height < default:
+        print(
+            "Going back before November 2020 downloads more data:\n"
+            f"    since August 2017     {format_size(network, 478559)}\n"
+            f"    since January 2015    {format_size(network, 337000)}\n"
+            f"    since September 2013  {format_size(network, network.first_height)}"
+        )
+    while True:
+        answer = input(f"YYYY-MM-DD or block height [{default}]: ").strip()
+        if not answer:
+            return None, default
+        try:
+            return parse_birthday(answer, network)
+        except UsageError as e:
+            print(f"Sorry, {e}")
+
+
+def format_size(network: Network, height: int) -> str:
+    size = network.estimate_filters(height, network.checkpoints[-1].height)
+    return f"{size / 1e6:,.0f} MB"
+
+
+def parse_birthday(text: str, network: Network) -> tuple[int | None, int | None]:
+    if text.isdecimal():
+        if int(text) < network.first_height:
+            raise UsageError(
+                f"blocks before height {network.first_height} are not supported"
+            )
+        return None, int(text)
+    try:
+        date = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
+    except ValueError as e:
+        raise UsageError("the birthday must be a height or YYYY-MM-DD") from e
+    if date > datetime.now(UTC):
+        raise UsageError("the birthday can't be in the future")
+    return int(date.timestamp()), None
+
+
+def cmd_rescan(args: argparse.Namespace) -> None:
+    async def run() -> None:
+        with closing(Wallet.open(args.wallet)) as wallet:
+            birthday = get_birthday(args.birthday, wallet.network)
+            async with (
+                open_synchronizer(args, wallet, LOCK_TIMEOUT) as synchronizer,
+                wallet.exclusive(LOCK_TIMEOUT),
+            ):
+                with progress_line():
+                    await synchronizer.set_birthday(*birthday)
+                await update(synchronizer, wallet)
+                print(f"Birthday:     {format_birthday(wallet)}")
+                print_balance(wallet)
+
+    asyncio.run(run())
 
 
 def cmd_seed(args: argparse.Namespace) -> None:
@@ -523,7 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument(
         "--birthday",
         metavar="HEIGHT|YYYY-MM-DD",
-        help="don't search transactions before this. The sync is much faster with it",
+        help="when the wallet was first used. Older coins are not found",
     )
     restore.add_argument(
         "--path",
@@ -540,6 +586,14 @@ def build_parser() -> argparse.ArgumentParser:
         cmd_find_path,
         "search payments with the derivation paths of other wallets, to use one",
         peers=True,
+    )
+    rescan = add(
+        "rescan", cmd_rescan, "search older blocks than the last time", peers=True
+    )
+    rescan.add_argument(
+        "--birthday",
+        metavar="HEIGHT|YYYY-MM-DD",
+        help="when the wallet was first used",
     )
     add("seed", cmd_seed, "show what is needed to restore the wallet")
     add("address", cmd_address, "show an unused receiving address")

@@ -382,6 +382,71 @@ def test_reorg_while_closed(node, tmp_path, monkeypatch, recent_blocks):
     wallet.close()
 
 
+def test_rescan(node, tmp_path, counter):
+    """Searching older blocks later gives the same result as a full restore"""
+    seed = Seed(Mnemonic("english").generate())
+    old_tip = node.rpc("getblockcount")
+    full = Wallet.create(
+        tmp_path / "full", REGTEST, seed, "pw", birthday_height=old_tip
+    )
+    addresses = [full.address()]
+    for amount in (70, 30):
+        node.rpc("sendtoaddress", addresses[0], amount)
+        node.generate(1)
+        run_sync(full, node)
+    start = full.tip_height + 1
+    node.rpc("sendtoaddress", full.address(), 500)
+    node.generate(1)
+    run_sync(full, node)
+    # This one spends coins from before the birthday, and its change comes back to us
+    pay(full, node, node.rpc("getnewaddress"), 550 * SATS)
+    node.generate(1)
+    run_sync(full, node)
+
+    wallet = Wallet.create(tmp_path / "w", REGTEST, seed, "pw", birthday_height=start)
+    counter.filters.clear()
+
+    def rescan(time_=None, height=None):
+        async def run():
+            peer = counter("127.0.0.1", node.port, REGTEST)
+            await peer.connect()
+            with closing(open_chain(wallet)) as chain:
+                synchronizer = Synchronizer(wallet, chain, [peer])
+                try:
+                    await synchronizer.set_birthday(time_, height)
+                    await synchronizer.sync()
+                finally:
+                    await synchronizer.close()
+
+        asyncio.run(run())
+
+    run_sync(wallet, node)
+    assert len(wallet.history()) < len(full.history())
+    for height in (start, start + 1):
+        with pytest.raises(SyncError, match=f"already searches .* since {start} "):
+            rescan(height=height)
+    with pytest.raises(SyncError, match="already searches"):
+        rescan(time_=int(time.time()) + 10 * 24 * 3600)
+    rescan(height=old_tip)
+    assert wallet.history() == full.history()
+    assert wallet.balance() == full.balance()
+    assert set(wallet.coins()) == set(full.coins())
+    assert wallet.store.scripts() == full.store.scripts()
+    assert counter.filters == []
+
+    # The blocks that were already searched are still checked after a reorganization
+    wallet.set_birthday(None, 1)
+    block = node.rpc("getblockhash", wallet.tip_height)
+    node.rpc("invalidateblock", block)
+    node.generate(2)
+    run_sync(wallet, node)
+    run_sync(full, node)
+    assert wallet.history() == full.history()
+    assert wallet.tip_height == full.tip_height == node.rpc("getblockcount")
+    wallet.close()
+    full.close()
+
+
 def test_simultaneous_syncs(node, tmp_path):
     wallets = [new_wallet(tmp_path / f"w{i}", os.urandom(16)) for i in range(3)]
     for wallet in wallets:
@@ -642,11 +707,20 @@ def test_cli(node, tmp_path):
     sieve("sync", peer)
     assert "pending" not in sieve("history")
 
-    sieve("restore", "--network=regtest", wallet="restored", SIEVE_SEED_PHRASE=phrase)
+    options = ("--network=regtest", "--birthday=1")
+    sieve("restore", *options, wallet="restored", SIEVE_SEED_PHRASE=phrase)
     sieve("sync", peer, wallet="restored")
     assert sieve("history", wallet="restored") == sieve("history")
     assert "1 with block filters" in sieve("peers", "--network=regtest", peer)
     sieve("sync", "--peer=127.0.0.1:1", error="none of the 1 nodes")
+
+    options = ("--network=regtest", f"--birthday={node.rpc('getblockcount')}")
+    sieve("restore", *options, wallet="recent", SIEVE_SEED_PHRASE=phrase)
+    sieve("sync", peer, wallet="recent")
+    assert sieve("history", wallet="recent") != sieve("history")
+    assert "Birthday:     2" in sieve("rescan", "--birthday=2", peer, wallet="recent")
+    assert sieve("history", wallet="recent") == sieve("history")
+    sieve("rescan", "--birthday=3", peer, wallet="recent", error="already searches")
 
 
 def test_find_path(node, tmp_path):
@@ -672,7 +746,7 @@ def test_find_path(node, tmp_path):
         return result.stdout
 
     peer = f"--peer=127.0.0.1:{node.port}"
-    restored = sieve("restore", "--network=regtest", "--passphrase")
+    restored = sieve("restore", "--network=regtest", "--passphrase", answer="\n")
     assert "Warning" not in restored
     assert "No payment was found" in sieve("find-path", peer)
 

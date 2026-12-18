@@ -18,7 +18,7 @@ from sieve.keys import (
     WrongPassword,
     encrypt,
 )
-from sieve.params import REGTEST
+from sieve.params import MAINNET, REGTEST
 from sieve.primitives import (
     NULL_HASH,
     BlockHeader,
@@ -363,7 +363,9 @@ def test_state_survives_reload(wallet):
     assert wallet.unconfirmed_txs() == [tx, child]
 
 
-def run_cli(monkeypatch, capsys, path, *args, **env):
+def run_cli(monkeypatch, capsys, path, *args, answers=(), **env):
+    answers = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
     for name, value in {"SIEVE_PASSWORD": "pw", **env}.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr("sys.argv", ["sieve", "-w", str(path), *args])
@@ -392,7 +394,7 @@ def test_seed_command(tmp_path, monkeypatch, capsys):
     assert phrase not in capsys.readouterr().out
 
     # The path and the passphrase are needed too
-    options = ("--path", "m/44h/899h/0h", "--passphrase")
+    options = ("--path", "m/44h/899h/0h", "--passphrase", "--birthday", "661649")
     env = {"SIEVE_SEED_PHRASE": phrase, "SIEVE_PASSPHRASE": "a  b "}
     restored = sieve("p", "restore", *options, **env)
     assert "First address (m/44'/899'/0'/0/0): ecash:" in restored
@@ -402,11 +404,26 @@ def test_seed_command(tmp_path, monkeypatch, capsys):
     assert "Path:        m/44'/899'/0'\n" in shown
     assert sieve("p", "address") != sieve("w", "address")
     with pytest.raises(SystemExit, match="not a valid derivation path"):
-        sieve("bad", "restore", "--path", "m/x", SIEVE_SEED_PHRASE=phrase)
+        sieve(
+            *("bad", "restore", "--path", "m/x", "--birthday", "700000"),
+            SIEVE_SEED_PHRASE=phrase,
+        )
     assert not (tmp_path / "bad").exists()
 
+    # It is asked when it is not given
+    env = {"SIEVE_SEED_PHRASE": phrase}
+    restored = sieve("d", "restore", answers=[""], **env)
+    assert "since September 2013  2,4" in restored
+    assert "Warning: the coins received before block 661649" in restored
+    assert backup(sieve("d", "seed")) == (phrase, "661649")
+    answers = ["last year", "250000", "2999-01-01", "2014-02-03"]
+    restored = sieve("q", "restore", answers=answers, **env)
+    assert restored.count("Sorry") == 3
+    assert "Warning" not in restored
+    assert backup(sieve("q", "seed")) == (phrase, "2014-02-03")
+
     # The birthday is shown in a format that the restore command accepts
-    for i, value in enumerate((birthday, "800000")):
+    for i, value in enumerate((birthday, "800000", "250001", "2013-09-01")):
         sieve(f"r{i}", "restore", "--birthday", value, SIEVE_SEED_PHRASE=phrase)
         assert backup(sieve(f"r{i}", "seed")) == (phrase, value)
         assert sieve(f"r{i}", "address") == sieve("w", "address")
@@ -464,3 +481,13 @@ def test_migration(tmp_path, monkeypatch, capsys):
     (tmp_path / "bad").write_bytes(b"not a database" * 100)
     with pytest.raises(SystemExit, match="not a sieve file"):
         run_cli(monkeypatch, capsys, tmp_path / "bad", "balance")
+
+
+def test_estimate_filters():
+    estimate = MAINNET.estimate_filters
+    assert estimate(980_001, 981_000) == 95 * 1000
+    assert estimate(661_648, 661_649) == 1700 + 95
+    parts = [(250_001, 400_000), (400_001, 1_000_000)]
+    assert sum(estimate(*part) for part in parts) == estimate(250_001, 1_000_000)
+    assert estimate(5, 4) == 0
+    assert REGTEST.estimate_filters(1, 100) == 0

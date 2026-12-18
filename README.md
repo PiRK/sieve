@@ -26,6 +26,7 @@ libsecp256k1 with eCash's Schnorr signatures:
     sieve send ecash:q... 1000 --peer my.node:8333
     sieve restore --birthday 2026-01-31
     sieve find-path --peer my.node:8333
+    sieve rescan --birthday 2017-08-01 --peer my.node:8333
     sieve seed
     sieve peers
 
@@ -58,6 +59,21 @@ The addresses must be P2PKH, at `<path>/0/*` for the receiving addresses and
 `<path>/1/*` for the change. The seed phrases made by Electrum with its own format are
 not BIP39, so they are not supported.
 
+## Older wallets
+
+`sieve restore` asks when the wallet was first used, unless `--birthday` is given. The
+default is November 2020. Older coins are not found with it, even if they are still
+there. To search older blocks later:
+
+    sieve rescan --birthday 2017-08-01 --peer my.node:8333
+
+The filters of older blocks are much larger, mostly those of 2016 and 2017. Going back
+to August 2017 needs about 300 MB, and going back to September 2013 about 2.4 GB. They
+are only downloaded once, for all your wallets. Searching all the blocks since 2013 takes
+more than 20 minutes. If it is interrupted, it continues at the next sync.
+
+BIP39 seed phrases were created in September 2013, so there is nothing to find before.
+
 ## Nodes
 
 Nodes only serve block filters with these options, which are off by default:
@@ -69,8 +85,9 @@ So for now, you need to run such a node or to know one.
 
 ## What is verified
 
-- Headers: proof of work, difficulty and time, from a checkpoint copied from Bitcoin
-  ABC. The chain with the most work is used.
+- Headers: proof of work, difficulty and time, from the last checkpoint copied from
+  Bitcoin ABC. The chain with the most work is used. The headers before that checkpoint
+  are proved by its hash.
 - Filters: all the peers must agree about them. If they don't, the sync stops.
 - Blocks: the transactions must match the header.
 
@@ -87,8 +104,6 @@ sees which blocks are downloaded, and which transactions are sent.
 - eTokens are not supported. The coins of any transaction that may carry some are
   locked, so that they are not burned.
 - Only one account for each wallet file.
-- Only the blocks after November 2020 can be searched. Coins received before are not
-  found, even if they are still there.
 
 ## Tests
 

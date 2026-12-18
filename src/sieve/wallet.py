@@ -142,11 +142,8 @@ class Wallet:
             store.set("network", network.name.encode())
             store.set("encrypted_seed", seed.encrypt(password))
             _store_account(store, account, account_path)
-            if birthday_time is not None:
-                store.set_int("birthday_time", birthday_time)
-            if birthday_height is not None:
-                store.set_int("birthday_height", birthday_height)
         wallet = cls(store)
+        wallet.set_birthday(birthday_time, birthday_height)
         with store.transaction():
             wallet._extend_addresses()
         return wallet
@@ -197,6 +194,21 @@ class Wallet:
     def account_path(self) -> str:
         path = self.store.get("account_path")
         return path.decode() if path else DEFAULT_ACCOUNT_PATH
+
+    def set_birthday(self, time_: int | None, height: int | None) -> None:
+        """Search all the blocks since this birthday at the next sync.
+
+        The transactions that we already know are kept. But all the addresses have to be
+        searched again, as the coins that are found now may have been spent later.
+        """
+        values = {"birthday_time": time_, "birthday_height": height}
+        with self.store.transaction():
+            for key, value in values.items():
+                self.store.set(key, None)
+                if value is not None:
+                    self.store.set_int(key, value)
+            self.store.set("start_height", None)
+            self.store.forget_scans()
 
     def switch_account(self, seed: Seed, account_path: str) -> None:
         """Use another derivation path. The wallet must then be synced again."""

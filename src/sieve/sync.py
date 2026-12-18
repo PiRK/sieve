@@ -18,6 +18,7 @@ import time
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import suppress
+from datetime import UTC, datetime
 from functools import partial
 from typing import TypeVar
 
@@ -96,20 +97,39 @@ class Synchronizer:
 
     async def sync(self) -> None:
         async with self._chain.lock(self._lock_timeout):
-            await self._init_chain()
-            # Ask every peer, because some can be late or on a chain with less work.
-            for peer in list(self.peers):
-                try:
-                    await self._sync_headers(peer)
-                except PeerError as e:
-                    await self._drop(peer, e)
-            if not self.peers:
-                raise NoPeers
-            await self._get_old_headers()
-            self._follow_chain()
-            self._init_start_height()
+            await self._sync_all_headers()
             await self._sync_filters()
             await self._scan()
+
+    async def set_birthday(self, time_: int | None, height: int | None) -> None:
+        """Make the next sync search older blocks."""
+        async with self._chain.lock(self._lock_timeout):
+            await self._sync_all_headers()
+            start = self._start()
+            header = self._chain.header(start - 1)
+            if (height is not None and height >= start) or (
+                time_ is not None and time_ - BIRTHDAY_MARGIN >= header.time
+            ):
+                date = datetime.fromtimestamp(header.time, UTC)
+                raise SyncError(
+                    f"the wallet already searches all the blocks since {start} "
+                    f"({date:%Y-%m-%d})"
+                )
+            self._wallet.set_birthday(time_, height)
+
+    async def _sync_all_headers(self) -> None:
+        await self._init_chain()
+        # Ask every peer, because some can be late or on a chain with less work.
+        for peer in list(self.peers):
+            try:
+                await self._sync_headers(peer)
+            except PeerError as e:
+                await self._drop(peer, e)
+        if not self.peers:
+            raise NoPeers
+        await self._get_old_headers()
+        self._init_start_height()
+        self._follow_chain()
 
     async def count_payments(self, scripts: Sequence[bytes]) -> Counter[bytes]:
         """Search scripts that are not in the wallet, after a sync.
@@ -413,9 +433,13 @@ class Synchronizer:
         first, last = heights or (start, start - 1)
         total = max(0, tip - last) + max(0, first - start)
         done = 0
+        size = self._network.estimate_filters(
+            last + 1, tip
+        ) + self._network.estimate_filters(start, first - 1)
+        step = f"filters (about {size / 1e6:,.0f} MB)" if size >= 1e6 else "filters"
         prev_header = self._chain.filter(last)[0] if heights else None
         while last < tip:
-            self._progress("filters", done, total)
+            self._progress(step, done, total)
             base, rows = await self._download_filters(
                 last + 1, min(last + MAX_FILTERS, tip)
             )
@@ -431,7 +455,7 @@ class Synchronizer:
             done += len(rows)
         # Another wallet may have needed only the recent ones
         while start < first:
-            self._progress("filters", done, total)
+            self._progress(step, done, total)
             _, rows = await self._download_filters(
                 max(start, first - MAX_FILTERS), first - 1
             )
