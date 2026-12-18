@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import os
 import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from . import __version__
 from .gcs import BASIC_FILTER_TYPE
@@ -44,11 +46,13 @@ MSG_BLOCK = 2
 MAX_HEADERS = 2000
 MAX_FILTER_HEADERS = 2000
 MAX_FILTERS = 1000
+MAX_ADDRESSES = 1000
 MAX_MESSAGE_SIZE = 2 * 1024 * 1024
 MAX_BLOCK_MESSAGE_SIZE = 32_000_000 + 256 * 1024
 
 CONNECT_TIMEOUT = 10
 REQUEST_TIMEOUT = 60
+ADDRESSES_TIMEOUT = 10
 # Nodes send a ping every 2 minutes
 IDLE_TIMEOUT = 300
 
@@ -67,6 +71,14 @@ class FilterHeaders:
 
     prev_header: bytes
     hashes: list[bytes]
+
+
+class NodeAddress(NamedTuple):
+    """The address of a node, as another one knows it. Nothing in it is verified."""
+
+    host: str
+    port: int
+    services: int
 
 
 class Peer:
@@ -199,6 +211,27 @@ class Peer:
         async with self._answer("pong"):
             pass
 
+    async def get_addresses(self) -> list[NodeAddress]:
+        """Get the addresses of other nodes. Nodes only answer this once."""
+        await self._send("getaddr")
+        # The answer is not immediate, so a ping can't tell that there is none. And the
+        # pong of the last request may still be on its way.
+        self._ping_nonce = b""
+        async with self._answer("addr", ADDRESSES_TIMEOUT) as r:
+
+            def read_address() -> NodeAddress:
+                r.read(4)  # when the node was last seen
+                services = r.uint(8)
+                ip = ipaddress.IPv6Address(r.read(16))
+                port = int.from_bytes(r.read(2), "big")
+                return NodeAddress(str(ip.ipv4_mapped or ip), port, services)
+
+            addresses = r.vector(read_address)
+            r.finish()
+        if len(addresses) > MAX_ADDRESSES:
+            raise PeerError(f"{self} sent too many addresses")
+        return addresses
+
     async def wait_for_block(self) -> None:
         """Wait until the peer announces a block, unless it did since the last call.
 
@@ -277,10 +310,12 @@ class Peer:
             raise PeerError(f"{self} closed the connection") from e
 
     @contextlib.asynccontextmanager
-    async def _answer(self, command: str) -> AsyncIterator[Reader]:
+    async def _answer(
+        self, command: str, timeout: float = REQUEST_TIMEOUT
+    ) -> AsyncIterator[Reader]:
         """Wait for a message, and give access to its payload."""
         try:
-            async with asyncio.timeout(REQUEST_TIMEOUT):
+            async with asyncio.timeout(timeout):
                 while True:
                     received, payload = await self._receive()
                     is_our_pong = received == "pong" and payload == self._ping_nonce
@@ -330,48 +365,3 @@ class Peer:
         if hash256(payload)[:4] != checksum:
             raise PeerError(f"{self} sent a {command} message with a bad checksum")
         return command, payload
-
-
-async def resolve_seeds(network: Network) -> list[tuple[str, int]]:
-    """Return node addresses from the DNS seeds. Most of them don't serve filters."""
-    loop = asyncio.get_running_loop()
-    results = await asyncio.gather(
-        *(loop.getaddrinfo(seed, network.port) for seed in network.dns_seeds),
-        return_exceptions=True,
-    )
-    hosts = {
-        str(info[4][0])
-        for result in results
-        if not isinstance(result, BaseException)
-        for info in result
-    }
-    return [(host, network.port) for host in sorted(hosts)]
-
-
-async def probe(
-    addresses: Sequence[tuple[str, int]], network: Network, wanted: int | None = None
-) -> tuple[list[Peer], list[Peer]]:
-    """Connect to nodes until enough of them serve block filters.
-
-    Return the connected peers that do, and the disconnected ones that don't.
-    """
-    suitable: list[Peer] = []
-    unsuitable: list[Peer] = []
-    queue = list(addresses)
-
-    async def worker() -> None:
-        while queue and (wanted is None or len(suitable) < wanted):
-            peer = Peer(*queue.pop(), network)
-            try:
-                await peer.connect()
-            except PeerError as e:
-                log.info("%s", e)
-                continue
-            if peer.services & REQUIRED_SERVICES == REQUIRED_SERVICES:
-                suitable.append(peer)
-            else:
-                await peer.close()
-                unsuitable.append(peer)
-
-    await asyncio.gather(*(worker() for _ in range(16)))
-    return suitable, unsuitable

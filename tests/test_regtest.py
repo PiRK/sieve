@@ -23,8 +23,9 @@ import pytest
 from mnemonic import Mnemonic
 
 from sieve.chain import ChainStore
+from sieve.discovery import find_peers
 from sieve.keys import DEFAULT_ACCOUNT_PATH, Seed
-from sieve.p2p import NotAvailable, Peer, PeerError, probe
+from sieve.p2p import NODE_NETWORK, NotAvailable, Peer, PeerError
 from sieve.params import REGTEST, Checkpoint
 from sieve.primitives import BlockHeader, Transaction, TxOutput
 from sieve.script import encode_address, p2pkh_script
@@ -933,12 +934,28 @@ def test_node_without_filters(tmp_path):
     try:
         node.rpc("getblockcount")
 
-        async def run():
-            return await probe([("127.0.0.1", node.port)], REGTEST)
+        # Each node is only asked for a part of the addresses that it knows
+        for i in range(100):
+            node.rpc("addpeeraddress", f"1.{i}.3.4", 1000 + i)
+        address = ("127.0.0.1", node.port)
 
-        suitable, unsuitable = asyncio.run(run())
-        assert not suitable
-        assert len(unsuitable) == 1
+        async def get_addresses():
+            peer = Peer(*address, REGTEST)
+            await peer.connect()
+            # The pong of this request may come after the next one is sent
+            await peer.get_headers([REGTEST.checkpoints[0].block_hash])
+            try:
+                return await peer.get_addresses()
+            finally:
+                await peer.close()
+
+        result = asyncio.run(find_peers([address], REGTEST, ask_others=False))
+        assert (result.peers, result.tried, result.reachable) == ([], 1, 1)
+        addresses = asyncio.run(get_addresses())
+        assert len(addresses) > 5
+        for host, port, services in addresses:
+            assert host == f"1.{port - 1000}.3.4"
+            assert services & NODE_NETWORK
     finally:
         node.stop()
         shutil.rmtree(node.datadir)

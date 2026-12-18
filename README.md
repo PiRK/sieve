@@ -30,7 +30,8 @@ libsecp256k1 with eCash's Schnorr signatures:
     sieve seed
     sieve peers
 
-Without `--peer`, the nodes are found with the DNS seeds.
+Without `--peer`, Sieve looks for nodes that serve block filters: it tries those of the
+DNS seeds, and asks them for the addresses of others.
 
 The files are in the data directory of the user, see `--data-dir` to change it:
 
@@ -88,8 +89,8 @@ Nodes only serve block filters with these options, which are off by default:
 
     bitcoind -blockfilterindex=1 -peerblockfilters=1
 
-On 2026-12-18, none of the 64 reachable mainnet nodes found with the DNS seeds did.
-So for now, you need to run such a node or to know one.
+On 2026-12-18, no public mainnet node did. So for now, you need to run such a node or to
+know one. `sieve peers` shows those that can be found.
 
 ## What is verified
 

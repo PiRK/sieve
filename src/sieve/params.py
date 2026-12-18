@@ -47,6 +47,8 @@ class Network:
     # Blocks can have the minimum difficulty after 20 minutes without a block
     allow_min_difficulty: bool = False
     dns_seeds: tuple[str, ...] = ()
+    # Whether the nodes can tell us to connect to private addresses
+    allow_local_peers: bool = False
 
     @property
     def first_height(self) -> int:
@@ -145,6 +147,7 @@ REGTEST = Network(
     ),
     asert_anchor=None,
     default_birthday=1,
+    allow_local_peers=True,
 )
 
 NETWORKS = {n.name: n for n in (MAINNET, TESTNET, REGTEST)}
