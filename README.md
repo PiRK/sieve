@@ -31,7 +31,8 @@ libsecp256k1 with eCash's Schnorr signatures:
     sieve peers
 
 Without `--peer`, Sieve looks for nodes that serve block filters: it tries those of the
-DNS seeds, and asks them for the addresses of others.
+DNS seeds, and asks them for the addresses of others. The good ones are remembered,
+including those given with `--peer`, so this option is only needed once.
 
 The files are in the data directory of the user, see `--data-dir` to change it:
 
@@ -40,8 +41,8 @@ The files are in the data directory of the user, see `--data-dir` to change it:
 - Windows: `%LOCALAPPDATA%\Sieve`
 
 `wallet.sieve` is the default wallet. Use `-w` for another file, anywhere. The block
-headers and filters are in `mainnet.chain`, and shared by all your wallets. Only the
-`.chain` files can be deleted safely: what is needed is downloaded again.
+headers and filters are in `mainnet.chain`, and the known nodes in `mainnet.peers`. Both
+are shared by all your wallets, and can be deleted: what is needed is downloaded again.
 
 Sieve has only been tested on Linux, and it does not run on Windows yet.
 

@@ -1,7 +1,10 @@
 """Search of peers in a simulated network."""
 
 import asyncio
+from contextlib import closing
 from typing import ClassVar
+
+import pytest
 
 from sieve.discovery import MAX_ADDRESSES_PER_SOURCE, find_peers
 from sieve.p2p import (
@@ -13,6 +16,13 @@ from sieve.p2p import (
     PeerError,
 )
 from sieve.params import MAINNET, REGTEST
+from sieve.peers import (
+    BAN_DURATION,
+    MAX_FAILURES,
+    SEARCH_INTERVAL,
+    PeerBook,
+    PeerSource,
+)
 
 
 class FakePeer(Peer):
@@ -135,3 +145,111 @@ def test_nodes_of_other_networks(monkeypatch):
     found, tried = search(monkeypatch, nodes, [*sources, "8.8.0.1", "8.9.0.1"])
     assert found == ["8.9.0.1"]
     assert len(tried) == 250
+
+
+@pytest.fixture
+def network(monkeypatch):
+    """Where some nodes are known by the DNS seeds"""
+    monkeypatch.setattr("sieve.discovery.Peer", FakePeer)
+    monkeypatch.setattr(FakePeer, "nodes", {})
+    monkeypatch.setattr(FakePeer, "log", [])
+    FakePeer.seeds = []
+
+    async def resolve_seeds(_):
+        return [(host, 8333) for host in FakePeer.seeds]
+
+    monkeypatch.setattr("sieve.peers.resolve_seeds", resolve_seeds)
+    return FakePeer
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    class Clock:
+        now = 1_800_000_000
+
+        def time(self):
+            return self.now
+
+    clock = Clock()
+    monkeypatch.setattr("sieve.peers.time", clock)
+    return clock
+
+
+def test_good_peers_are_remembered(tmp_path, network, clock):
+    def connect(chosen=(), current=(), liars=()):
+        """Return the hosts of the new peers, and those that were tried"""
+        network.log.clear()
+        with closing(PeerBook.open(tmp_path, MAINNET)) as book:
+            source = PeerSource(MAINNET, book, [(host, 8333) for host in chosen])
+            source.ban((host, 8333) for host in liars)
+            peers = asyncio.run(source.connect(current))
+        for peer in peers:
+            asyncio.run(peer.close())
+        return {p.host for p in peers}, set(network.log)
+
+    good = {f"5.{i}.0.1" for i in range(4)}
+    network.nodes = dict.fromkeys(good, (FILTERS, [])) | {"9.0.0.1": (1, [])}
+    network.seeds = ["5.0.0.1", "9.0.0.1"]
+    # Only one is found
+    assert connect() == ({"5.0.0.1"}, {"5.0.0.1", "9.0.0.1"})
+    # It is enough for a while, as others are unlikely to be found
+    assert connect() == ({"5.0.0.1"}, {"5.0.0.1"})
+    clock.now += SEARCH_INTERVAL + 1
+    assert connect()[1] == {"5.0.0.1", "9.0.0.1"}
+    # Those of the user are remembered too, but no other is used with them
+    assert connect(["5.1.0.1"]) == ({"5.1.0.1"}, {"5.1.0.1"})
+    assert connect(["5.2.0.1", "9.0.0.2"])[0] == {"5.2.0.1"}
+    three = {"5.0.0.1", "5.1.0.1", "5.2.0.1"}
+    clock.now += SEARCH_INTERVAL + 1
+    assert connect() == (three, three)
+
+    # Only the missing ones are added
+    current = [FakePeer("5.0.0.1", 8333, MAINNET), FakePeer("5.3.0.1", 8333, MAINNET)]
+    found, tried = connect(current=current)
+    assert len(found) == 1
+    assert tried <= three - {"5.0.0.1"}
+    assert connect(current=[*current, current[0]])[1] != set()
+
+    # One that lied is not used anymore, unless the user wants to
+    found, tried = connect(liars=["5.1.0.1"])
+    assert found == {"5.0.0.1", "5.2.0.1"}
+    network.seeds = ["5.1.0.1"]
+    clock.now += SEARCH_INTERVAL + 1
+    assert "5.1.0.1" not in connect()[1]
+    assert connect(["5.1.0.1"])[0] == {"5.1.0.1"}
+    assert "5.1.0.1" not in connect()[1]
+    clock.now += BAN_DURATION + 1
+    assert "5.1.0.1" in connect()[0]
+
+
+def test_dead_peers_are_forgotten(tmp_path, network, clock):
+    network.nodes = {"5.0.0.1": (FILTERS, []), "5.1.0.1": (FILTERS, [])}
+
+    def connect():
+        source = PeerSource(MAINNET, book)
+        return {p.host for p in asyncio.run(source.connect())}
+
+    with closing(PeerBook.open(tmp_path, MAINNET)) as book:
+        book.add_results([("5.0.0.1", 8333), ("5.1.0.1", 8333)])
+        assert connect() == {"5.0.0.1", "5.1.0.1"}
+        # Nothing is forgotten when we are offline
+        nodes, network.nodes = network.nodes, {}
+        for _ in range(MAX_FAILURES + 1):
+            assert connect() == set()
+        network.nodes = nodes
+        assert connect() == {"5.0.0.1", "5.1.0.1"}
+        del nodes["5.1.0.1"]
+        for _ in range(MAX_FAILURES):
+            assert ("5.1.0.1", 8333) in book.candidates()
+            assert connect() == {"5.0.0.1"}
+        assert book.candidates() == [("5.0.0.1", 8333)]
+
+
+def test_only_liars(tmp_path, network):
+    with closing(PeerBook.open(tmp_path, MAINNET)) as book:
+        source = PeerSource(MAINNET, book, [("5.0.0.1", 8333), ("5.1.0.1", 8333)])
+        source.ban({("5.0.0.1", 8333)})
+        assert not source.has_only_liars
+        source.ban({("5.1.0.1", 8333)})
+        assert source.has_only_liars
+        assert not PeerSource(MAINNET, book).has_only_liars

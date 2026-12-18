@@ -903,6 +903,10 @@ def test_cli(node, tmp_path):
     assert sieve("history", wallet="recent") == sieve("history")
     sieve("rescan", "--birthday=3", peer, wallet="recent", error="already searches")
 
+    # The node is remembered
+    assert "Block height" in sieve("sync")
+    assert "1 with block filters" in sieve("peers", "--network=regtest")
+
 
 def test_find_path(node, tmp_path):
     """Coins of other wallets are found and can be spent"""

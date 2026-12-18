@@ -17,7 +17,7 @@ from pathlib import Path
 
 from .chain import ChainStore
 from .database import StoreError
-from .discovery import Address, find_peers, resolve_seeds
+from .discovery import find_peers, resolve_seeds
 from .keys import (
     COMMON_ACCOUNT_PATHS,
     DEFAULT_ACCOUNT_PATH,
@@ -28,6 +28,7 @@ from .keys import (
 from .p2p import Peer, PeerError
 from .params import NETWORKS, Network
 from .paths import default_data_dir
+from .peers import PeerBook, PeerSource
 from .serialize import hash_to_hex
 from .sync import NoPeers, SyncError, Synchronizer
 from .wallet import (
@@ -40,8 +41,6 @@ from .wallet import (
 )
 
 SATS_PER_XEC = 100
-# Enough to notice a peer that lies about filters
-WANTED_PEERS = 3
 # In seconds
 LOCK_TIMEOUT = 10
 MAX_RECONNECT_DELAY = 60
@@ -113,17 +112,21 @@ def progress_line() -> Iterator[None]:
             print("\r\x1b[K", end="", file=sys.stderr, flush=True)
 
 
-async def connect(args: argparse.Namespace, network: Network) -> list[Peer]:
-    if args.peer:
-        addresses = [parse_peer(p, network) for p in args.peer]
-        result = await find_peers(addresses, network, ask_others=False)
-    else:
-        with progress_line():
-            show_message("Looking for nodes that serve block filters")
-            addresses = await resolve_seeds(network)
-            result = await find_peers(addresses, network, WANTED_PEERS)
-    peers = result.peers
+@contextmanager
+def open_source(args: argparse.Namespace, network: Network) -> Iterator[PeerSource]:
+    def on_search() -> None:
+        show_message("Looking for nodes that serve block filters")
+
+    chosen = [parse_peer(p, network) for p in args.peer or ()]
+    with closing(PeerBook.open(args.data_dir, network)) as book:
+        yield PeerSource(network, book, chosen, on_search)
+
+
+async def connect(source: PeerSource) -> list[Peer]:
+    with progress_line():
+        peers = await source.connect()
     if not peers:
+        result = source.last_result
         raise UsageError(
             f"none of the {result.tried} nodes tried serves block filters "
             f"({result.reachable} answered). Use --peer with a node that runs with "
@@ -141,13 +144,17 @@ async def connect(args: argparse.Namespace, network: Network) -> list[Peer]:
 @asynccontextmanager
 async def open_synchronizer(
     args: argparse.Namespace, wallet: Wallet, lock_timeout: float | None
-) -> AsyncIterator[Synchronizer]:
-    with closing(ChainStore.open(args.data_dir, wallet.network)) as chain:
-        peers = await connect(args, wallet.network)
+) -> AsyncIterator[tuple[Synchronizer, PeerSource]]:
+    with (
+        closing(ChainStore.open(args.data_dir, wallet.network)) as chain,
+        open_source(args, wallet.network) as source,
+    ):
+        peers = await connect(source)
         synchronizer = Synchronizer(wallet, chain, peers, show_progress, lock_timeout)
         try:
-            yield synchronizer
+            yield synchronizer, source
         finally:
+            source.ban(synchronizer.liars)
             await synchronizer.close()
 
 
@@ -166,7 +173,7 @@ async def synced_wallet(
     """Open and sync the wallet, and lock it until the end of this context."""
     with closing(Wallet.open(args.wallet)) as wallet:
         async with (
-            open_synchronizer(args, wallet, LOCK_TIMEOUT) as synchronizer,
+            open_synchronizer(args, wallet, LOCK_TIMEOUT) as (synchronizer, _),
             wallet.exclusive(LOCK_TIMEOUT),
         ):
             await update(synchronizer, wallet)
@@ -306,7 +313,7 @@ def cmd_rescan(args: argparse.Namespace) -> None:
         with closing(Wallet.open(args.wallet)) as wallet:
             birthday = get_birthday(args.birthday, wallet.network)
             async with (
-                open_synchronizer(args, wallet, LOCK_TIMEOUT) as synchronizer,
+                open_synchronizer(args, wallet, LOCK_TIMEOUT) as (synchronizer, _),
                 wallet.exclusive(LOCK_TIMEOUT),
             ):
                 with progress_line():
@@ -334,7 +341,7 @@ def cmd_find_path(args: argparse.Namespace) -> None:
                 path: first_scripts(seed.account(path), GAP_LIMIT) for path in paths
             }
             async with (
-                open_synchronizer(args, wallet, LOCK_TIMEOUT) as synchronizer,
+                open_synchronizer(args, wallet, LOCK_TIMEOUT) as (synchronizer, _),
                 wallet.exclusive(LOCK_TIMEOUT),
             ):
                 await update(synchronizer, wallet)
@@ -420,43 +427,21 @@ def cmd_sync(args: argparse.Namespace) -> None:
 def cmd_watch(args: argparse.Namespace) -> None:
     async def run() -> None:
         with closing(Wallet.open(args.wallet)) as wallet:
-            async with open_synchronizer(args, wallet, None) as synchronizer:
-                addresses = (
-                    [parse_peer(p, wallet.network) for p in args.peer]
-                    if args.peer
-                    else [(p.host, p.port) for p in synchronizer.peers]
-                )
-                await watch(wallet, synchronizer, addresses, search=not args.peer)
+            async with open_synchronizer(args, wallet, None) as (synchronizer, source):
+                await watch(wallet, synchronizer, source)
 
     # Interrupting it is the normal way to stop.
     with suppress(KeyboardInterrupt):
         asyncio.run(run())
 
 
-async def watch(
-    wallet: Wallet,
-    synchronizer: Synchronizer,
-    addresses: list[Address],
-    search: bool,
-) -> None:
-    network = wallet.network
-
+async def watch(wallet: Wallet, synchronizer: Synchronizer, source: PeerSource) -> None:
     async def reconnect() -> None:
-        # Those that we lose are replaced by themselves, as it takes a while to find
-        # others that serve filters.
-        connected = {(p.host, p.port) for p in synchronizer.peers}
-        missing = [a for a in addresses if a not in connected | synchronizer.liars]
-        if addresses and not (missing or connected or search):
+        source.ban(synchronizer.liars)
+        if source.has_only_liars:
             raise SyncError("all the nodes served false filters")
-        result = await find_peers(missing, network, ask_others=False)
-        synchronizer.peers += result.peers
-        if search and not synchronizer.peers:
-            seeds = await resolve_seeds(network)
-            result = await find_peers(
-                seeds, network, WANTED_PEERS, exclude=synchronizer.liars
-            )
-            synchronizer.peers += result.peers
-            addresses.extend((p.host, p.port) for p in result.peers)
+        with progress_line():
+            synchronizer.peers += await source.connect(synchronizer.peers)
 
     async with wallet.exclusive():
         await update(synchronizer, wallet)
@@ -523,12 +508,13 @@ def cmd_send(args: argparse.Namespace) -> None:
 def cmd_peers(args: argparse.Namespace) -> None:
     async def run() -> None:
         network = NETWORKS[args.network]
-        addresses = (
-            [parse_peer(p, network) for p in args.peer]
-            if args.peer
-            else await resolve_seeds(network)
-        )
-        result = await find_peers(addresses, network, ask_others=not args.peer)
+        chosen = [parse_peer(p, network) for p in args.peer or ()]
+        with closing(PeerBook.open(args.data_dir, network)) as book:
+            known = chosen or book.candidates()
+            addresses = chosen or known + await resolve_seeds(network)
+            result = await find_peers(addresses, network, ask_others=not args.peer)
+            good = {(p.host, p.port) for p in result.peers}
+            book.add_results(good, set(known) - good)
         for peer in result.peers:
             print(f"{peer}  {peer.user_agent}  height {peer.start_height}")
             await peer.close()
