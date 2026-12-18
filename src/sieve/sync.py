@@ -2,11 +2,13 @@
 
  1. Download the block headers, and check their proof of work.
  2. Download the filter of each block since the wallet's birthday. Filters are not
-    covered by the proof of work, so all the peers must agree about their hashes.
+    covered by the proof of work. Those before the last checkpoint are proved by its
+    filter header. For the others, all the peers must agree. If they don't, the block
+    shows who lies.
  3. Search our scripts in the filters, and download the blocks that match.
 
-A peer that lies can only hide transactions, by serving wrong filters. It can't
-invent any: transactions are only taken from blocks with a valid proof of work.
+If all the peers lie, they can only hide transactions, by serving wrong filters. They
+can't invent any: transactions are only taken from blocks with a valid proof of work.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from functools import partial
 from typing import TypeVar
 
 from .chain import ChainStore
+from .discovery import Address
+from .evidence import plausible_filters
 from .gcs import filter_header, match_any
 from .p2p import (
     MAX_FILTERS,
@@ -71,7 +75,17 @@ class NoPeers(SyncError):
 
 
 class FilterConflict(SyncError):
-    """Peers disagree about a filter, so at least one is hiding transactions."""
+    """Peers disagree about a filter, and we can't tell which one is right."""
+
+
+class FalseFilter(PeerError):
+    """The peer lied about a filter, so it may be hiding transactions."""
+
+    def __init__(self, peer: Peer, height: int):
+        super().__init__(
+            f"{peer} served a false filter for block {height}, so it may be trying to "
+            "hide transactions. It is not used anymore"
+        )
 
 
 class InvalidHeader(PeerError):
@@ -88,6 +102,8 @@ class Synchronizer:
         lock_timeout: float | None = None,
     ):
         self.peers = list(peers)
+        # Those that lied. Don't connect to them again.
+        self.liars: set[Address] = set()
         self._wallet = wallet
         self._store = wallet.store
         self._chain = chain
@@ -99,6 +115,8 @@ class Synchronizer:
         async with self._chain.lock(self._lock_timeout):
             await self._sync_all_headers()
             await self._sync_filters()
+            # Some filters may have been replaced
+            self._follow_chain()
             await self._scan()
 
     async def set_birthday(self, time_: int | None, height: int | None) -> None:
@@ -190,7 +208,11 @@ class Synchronizer:
     # Peers
 
     async def _drop(self, peer: Peer, reason: PeerError) -> None:
+        if peer not in self.peers:
+            return
         log.warning("%s", reason)
+        if isinstance(reason, FalseFilter):
+            self.liars.add((peer.host, peer.port))
         self.peers.remove(peer)
         await peer.close()
 
@@ -373,12 +395,20 @@ class Synchronizer:
             self._chain.add_headers(fork + 1, headers)
 
     def _follow_chain(self) -> None:
-        """Undo the blocks that were replaced since the wallet was last synced."""
+        """Undo the blocks that were replaced since the wallet was last synced.
+
+        Do the same with those whose filter was false: they must be searched again.
+        """
         blocks = self._store.recent_blocks()
         if not blocks:
             return
-        for height, block_hash in reversed(blocks):
-            if self._chain.block_hashes(height, height) == [block_hash]:
+        for height, *state in reversed(blocks):
+            current = self._chain.block_states(height, height)
+            # Either filter header can be unknown
+            if current and all(
+                ours == theirs or None in (ours, theirs)
+                for ours, theirs in zip(state, current[0], strict=True)
+            ):
                 fork = height
                 break
         else:
@@ -399,8 +429,16 @@ class Synchronizer:
         first = max(height - RECENT_BLOCKS + 1, blocks[-1][0] + 1 if blocks else 0)
         if first <= height:
             first = max(first, self._first_header())
+            start = self._start()
             self._store.add_recent_blocks(
-                first, self._chain.block_hashes(first, height)
+                first,
+                [
+                    # The filters before the birthday don't matter
+                    (block_hash, filter_header_ if i >= start else None)
+                    for i, (block_hash, filter_header_) in enumerate(
+                        self._chain.block_states(first, height), first
+                    )
+                ],
             )
 
     # Filters
@@ -423,91 +461,238 @@ class Synchronizer:
             heights, True, key=lambda height: not self._is_before_birthday(height)
         )
         with self._store.transaction():
-            self._remember_blocks(start - 1)
             self._store.set_int("start_height", start)
+            self._remember_blocks(start - 1)
 
     async def _sync_filters(self) -> None:
         """Download the filters from the birthday to the tip, if we don't have them."""
+        await self._check_stored_filters()
+        checkpoint = self._network.checkpoints[-1].height
         start, tip = self._start(), self._tip()
-        heights = self._chain.filter_range()
-        first, last = heights or (start, start - 1)
+        # Always get all those that come after the checkpoint, to be able to check them
+        first, last = self._chain.filter_range() or (checkpoint + 1, checkpoint)
         total = max(0, tip - last) + max(0, first - start)
         done = 0
         size = self._network.estimate_filters(
             last + 1, tip
         ) + self._network.estimate_filters(start, first - 1)
         step = f"filters (about {size / 1e6:,.0f} MB)" if size >= 1e6 else "filters"
-        prev_header = self._chain.filter(last)[0] if heights else None
         while last < tip:
             self._progress(step, done, total)
-            base, rows = await self._download_filters(
-                last + 1, min(last + MAX_FILTERS, tip)
-            )
-            if prev_header not in (None, base):
-                raise FilterConflict(
-                    f"the filters before block {last + 1} are not the ones that were "
-                    "received earlier"
-                )
+            heights = range(last + 1, min(last + MAX_FILTERS, tip) + 1)
+            rows = await self._get_agreed_filters(heights, self._filter_header(last))
             with self._chain.transaction():
                 self._chain.add_filters(last + 1, rows)
-            prev_header = rows[-1][0]
             last += len(rows)
             done += len(rows)
-        # Another wallet may have needed only the recent ones
         while start < first:
             self._progress(step, done, total)
-            _, rows = await self._download_filters(
-                max(start, first - MAX_FILTERS), first - 1
-            )
-            header, filter_ = self._chain.filter(first)
-            if filter_header(hash256(filter_), rows[-1][0]) != header:
-                raise FilterConflict(
-                    f"the filters after block {first - 1} are not the ones that were "
-                    "received earlier"
-                )
+            heights = range(max(start, first - MAX_FILTERS), first)
+            rows = await self._ask_any(partial(self._get_proved_filters, heights))
             first -= len(rows)
             with self._chain.transaction():
                 self._chain.add_filters(first, rows)
             done += len(rows)
 
-    async def _download_filters(
-        self, first: int, last: int
-    ) -> tuple[bytes, list[tuple[bytes, bytes]]]:
-        """Return the filter header before these blocks, and theirs with the filters."""
-        hashes = self._chain.block_hashes(first, last)
-        base, filter_hashes = await self._agreed_filter_hashes(first, hashes)
-        filters = await self._get_filters(first, hashes, filter_hashes)
-        rows = []
-        header = base
-        for filter_, filter_hash in zip(filters, filter_hashes, strict=True):
+    def _filter_header(self, height: int) -> bytes | None:
+        """The filter header of a block. We must have its filter, or the next one."""
+        if self._chain.block_states(height, height)[0][1] is not None:
+            return self._chain.filter(height)[0]
+        assert height == self._network.checkpoints[-1].height
+        return self._network.last_filter_header
+
+    async def _check_stored_filters(self) -> None:
+        """Replace the stored filters if they are false.
+
+        This is possible if all the peers lied when they were downloaded.
+        """
+        checkpoint = self._network.checkpoints[-1].height
+        while heights := self._chain.filter_range():
+            first, last = heights
+            proof = self._network.last_filter_header
+            if first <= checkpoint <= last and self._filter_header(checkpoint) != (
+                proof or self._filter_header(checkpoint)
+            ):
+                # The checkpoint is new
+                self._remove_filters(first)
+                return
+            if last <= checkpoint:
+                return
+            for peer in list(self.peers):
+                try:
+                    false_height = await self._compare_filters(peer, checkpoint, last)
+                except PeerError as e:
+                    await self._drop(peer, e)
+                    continue
+                if false_height is not None:
+                    self._remove_filters(false_height)
+                    # Compare the others with what is left
+                    break
+            else:
+                break
+        if not self.peers:
+            raise NoPeers
+
+    def _remove_filters(self, first: int) -> None:
+        log.warning(
+            "The filters from block %d were false. The blocks are searched again", first
+        )
+        with self._chain.transaction():
+            self._chain.remove_filters(first)
+
+    async def _compare_filters(
+        self, peer: Peer, checkpoint: int, last: int
+    ) -> int | None:
+        """Compare the filters of a peer with the ones that we have.
+
+        Return the height of the first one that is false in ours, if any.
+        """
+
+        async def ask(height: int) -> tuple[bytes, bytes]:
+            """The filter header before this block, and the filter hash"""
+            hashes = self._chain.block_hashes(height, height)
+            answer = await self._get_filter_headers(peer, height, hashes)
+            return answer.prev_header, answer.hashes[0]
+
+        # Each header depends on all the filters before it, so we can search the first
+        # difference by bisection.
+        same, different = checkpoint, last + 1
+        height = last
+        while different - same > 1:
+            prev_header, filter_hash = await ask(height)
+            if filter_header(filter_hash, prev_header) == self._filter_header(height):
+                same = height
+            else:
+                different = height
+            height = (same + different) // 2
+        if different > last:
+            return None
+        prev_header, filter_hash = await ask(different)
+        if prev_header != (self._filter_header(same) or prev_header):
+            raise FalseFilter(peer, same)
+        ours = self._chain.filter(different)[1]
+        if filter_hash == hash256(ours):
+            # Only possible if we don't know the filter header of the checkpoint
+            raise FilterConflict(f"{peer} has other filters before block {different}")
+        plausible = await self._judge(
+            different, {filter_hash: [peer]}, {hash256(ours): ours}
+        )
+        if filter_hash not in plausible:
+            raise FalseFilter(peer, different)
+        if hash256(ours) in plausible:
+            raise FilterConflict(
+                f"{peer} has another filter for block {different} than the one that "
+                "was received earlier"
+            )
+        return different
+
+    async def _get_agreed_filters(
+        self, heights: range, base: bytes | None
+    ) -> list[tuple[bytes, bytes]]:
+        """Return the filter headers and filters of blocks after the checkpoint.
+
+        All the peers must agree about them. The base is the filter header before them.
+        """
+        hashes = self._chain.block_hashes(heights[0], heights[-1])
+        base, filter_hashes = await self._agreed_filter_hashes(heights, hashes, base)
+
+        async def request(peer: Peer) -> list[bytes]:
+            return await self._get_filters(peer, heights[0], hashes, filter_hashes)
+
+        return _with_headers(await self._ask_any(request), base)
+
+    async def _get_proved_filters(
+        self, heights: range, peer: Peer
+    ) -> list[tuple[bytes, bytes]]:
+        """Return the filter headers and filters of blocks before those that we have."""
+        hashes = self._chain.block_hashes(heights[0], heights[-1])
+        answer = await self._get_filter_headers(peer, heights[0], hashes)
+        header = answer.prev_header
+        for filter_hash in answer.hashes:
             header = filter_header(filter_hash, header)
-            rows.append((header, filter_))
-        return base, rows
+        # They must lead to the ones that we know
+        if heights.stop <= self._tip():
+            next_header, next_filter = self._chain.filter(heights.stop)
+            is_proved = filter_header(hash256(next_filter), header) == next_header
+        else:
+            is_proved = header == (self._network.last_filter_header or header)
+        if not is_proved:
+            raise FalseFilter(peer, heights[-1])
+        filters = await self._get_filters(peer, heights[0], hashes, answer.hashes)
+        return _with_headers(filters, answer.prev_header)
 
     async def _agreed_filter_hashes(
-        self, height: int, hashes: Sequence[bytes]
+        self, heights: range, hashes: Sequence[bytes], base: bytes | None
     ) -> tuple[bytes, list[bytes]]:
         peers = list(self.peers)
         results = await asyncio.gather(
-            *(self._get_filter_headers(peer, height, hashes) for peer in peers),
+            *(self._get_filter_headers(peer, heights[0], hashes) for peer in peers),
             return_exceptions=True,
         )
-        answers = []
+        answers: dict[Peer, FilterHeaders] = {}
         for peer, result in zip(peers, results, strict=True):
             if isinstance(result, PeerError):
                 await self._drop(peer, result)
             elif isinstance(result, BaseException):
                 raise result
+            elif base is not None and result.prev_header != base:
+                await self._drop(peer, FalseFilter(peer, heights[0] - 1))
             else:
-                answers.append(result)
-        if not answers:
-            raise NoPeers
-        if any(answer != answers[0] for answer in answers):
+                answers[peer] = result
+        while answers:
+            first = next(iter(answers.values()))
+            if all(answer == first for answer in answers.values()):
+                return first.prev_header, first.hashes
+            if any(a.prev_header != first.prev_header for a in answers.values()):
+                raise FilterConflict(
+                    f"the peers disagree about the filters before block {heights[0]}: "
+                    + ", ".join(map(str, answers))
+                )
+            await self._resolve_conflict(heights, answers)
+            answers = {p: a for p, a in answers.items() if p in self.peers}
+        raise NoPeers
+
+    async def _resolve_conflict(
+        self, heights: range, answers: dict[Peer, FilterHeaders]
+    ) -> None:
+        """Drop the peers that lie about the first filter on which they disagree."""
+        columns = list(zip(*(a.hashes for a in answers.values()), strict=True))
+        index = next(i for i, hashes in enumerate(columns) if len(set(hashes)) > 1)
+        height, filter_hashes = heights[index], columns[index]
+        sources: dict[bytes, list[Peer]] = {}
+        for peer, filter_hash in zip(answers, filter_hashes, strict=True):
+            sources.setdefault(filter_hash, []).append(peer)
+        plausible = await self._judge(height, sources, {})
+        for filter_hash, peers in sources.items():
+            if filter_hash not in plausible:
+                for peer in peers:
+                    await self._drop(peer, FalseFilter(peer, height))
+        if len(plausible) > 1:
             raise FilterConflict(
-                f"the peers disagree about the filters of blocks {height} to "
-                f"{height + len(hashes) - 1}: {', '.join(map(str, self.peers))}"
+                f"the peers disagree about the filter of block {height}, and the block "
+                f"does not tell which one is right: {', '.join(map(str, self.peers))}"
             )
-        return answers[0].prev_header, answers[0].hashes
+
+    async def _judge(
+        self, height: int, sources: dict[bytes, list[Peer]], known: dict[bytes, bytes]
+    ) -> set[bytes]:
+        """Download a block, and return the hashes of the filters that can be right.
+
+        Each filter is either known, or comes from the peers that gave its hash.
+        """
+        header = self._chain.header(height)
+        filters = dict(known)
+        for filter_hash, peers in sources.items():
+            for peer in peers:
+                try:
+                    (filters[filter_hash],) = await self._get_filters(
+                        peer, height, [header.hash], [filter_hash]
+                    )
+                    break
+                except PeerError as e:
+                    await self._drop(peer, e)
+        block = await self._ask_any(partial(Peer.get_block, header=header))
+        return plausible_filters(block, filters)
 
     async def _get_filter_headers(
         self, peer: Peer, height: int, hashes: Sequence[bytes]
@@ -525,15 +710,16 @@ class Synchronizer:
         return await request()
 
     async def _get_filters(
-        self, height: int, hashes: Sequence[bytes], filter_hashes: Sequence[bytes]
+        self,
+        peer: Peer,
+        height: int,
+        hashes: Sequence[bytes],
+        filter_hashes: Sequence[bytes],
     ) -> list[bytes]:
-        async def request(peer: Peer) -> list[bytes]:
-            filters = await peer.get_filters(height, hashes)
-            if [hash256(f) for f in filters] != list(filter_hashes):
-                raise PeerError(f"{peer} sent filters that don't match their hashes")
-            return filters
-
-        return await self._ask_any(request)
+        filters = await peer.get_filters(height, hashes)
+        if [hash256(f) for f in filters] != list(filter_hashes):
+            raise PeerError(f"{peer} sent filters that don't match their hashes")
+        return filters
 
     # Search
 
@@ -568,7 +754,7 @@ class Synchronizer:
                 if not match_any(filter_, block_hash, scripts):
                     continue
             except DeserializationError as e:
-                # The peers agreed about this filter, so there is no better one.
+                # The peers agree about this filter, so there is no better one.
                 raise FilterConflict(f"block {height} has an invalid filter") from e
             header = self._chain.header(height)
             yield height, await self._ask_any(partial(Peer.get_block, header=header))
@@ -590,3 +776,13 @@ class Synchronizer:
         with self._store.transaction():
             self._store.set_scanned(scripts, last)
             self._remember_blocks(last)
+
+
+def _with_headers(filters: Sequence[bytes], base: bytes) -> list[tuple[bytes, bytes]]:
+    """Add the filter header of each filter. The base is the one before them."""
+    rows = []
+    header = base
+    for filter_ in filters:
+        header = filter_header(hash256(filter_), header)
+        rows.append((header, filter_))
+    return rows

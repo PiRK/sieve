@@ -49,7 +49,7 @@ class FakePeer(Peer):
 FILTERS = NODE_NETWORK | NODE_COMPACT_FILTERS
 
 
-def search(monkeypatch, nodes, seeds, wanted=3, network=MAINNET):
+def search(monkeypatch, nodes, seeds, wanted=3, network=MAINNET, exclude=()):
     """Return the hosts that were found, and all those that were tried"""
     created = []
 
@@ -61,7 +61,8 @@ def search(monkeypatch, nodes, seeds, wanted=3, network=MAINNET):
     monkeypatch.setattr(FakePeer, "nodes", nodes)
     monkeypatch.setattr(FakePeer, "log", [])
     addresses = [(host, 8333) for host in seeds]
-    result = asyncio.run(find_peers(addresses, network, wanted))
+    excluded = {(host, 8333) for host in exclude}
+    result = asyncio.run(find_peers(addresses, network, wanted, exclude=excluded))
     still_open = {p.host for p in created if getattr(p, "is_open", False)}
     assert still_open == {p.host for p in result.peers}
     assert result.tried == len(FakePeer.log) == len(set(FakePeer.log))
@@ -81,6 +82,11 @@ def test_find_peers_from_others(monkeypatch):
     # The other one does not say that it serves filters
     assert "5.1.0.2" not in tried
     assert "5.9.9.9" in tried
+
+    excluded = ["5.1.0.3", "2a01:4f8::1"]
+    found, tried = search(monkeypatch, nodes, ["5.1.0.1", "5.1.0.3"], exclude=excluded)
+    assert found == ["5.2.0.1"]
+    assert not tried & set(excluded)
 
 
 def test_find_peers_is_not_fooled(monkeypatch):

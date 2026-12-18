@@ -97,12 +97,22 @@ know one. `sieve peers` shows those that can be found.
 - Headers: proof of work, difficulty and time, from the last checkpoint copied from
   Bitcoin ABC. The chain with the most work is used. The headers before that checkpoint
   are proved by its hash.
-- Filters: all the peers must agree about them. If they don't, the sync stops.
+- Filters: those before the last checkpoint are proved by its filter header, which is
+  part of Sieve like the checkpoint. For the next ones, all the peers must agree. If they
+  don't, the block is downloaded to see whose filter is wrong, and those peers are not
+  used anymore. The filters received earlier are compared with the current peers too, and
+  replaced if they were false.
 - Blocks: the transactions must match the header.
 
-A node can't invent a payment without mining a block. But it can hide some by serving
-wrong filters, if it is the only peer or if all the peers lie together. A node also
-sees which blocks are downloaded, and which transactions are sent.
+A node can't invent a payment without mining a block. But it can hide recent ones by
+serving wrong filters, if it is the only peer or if all the peers lie together. They are
+found as soon as there is an honest peer.
+
+When two filters both look right, the sync stops. This can happen when an input does not
+reveal which address it spends, so a dishonest peer could use it to block the wallet.
+Use `--peer` with a node that you trust in this case.
+
+A node also sees which blocks are downloaded, and which transactions are sent.
 
 ## Limitations
 

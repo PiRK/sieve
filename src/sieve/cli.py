@@ -131,7 +131,7 @@ async def connect(args: argparse.Namespace, network: Network) -> list[Peer]:
         )
     if len(peers) == 1:
         print(
-            f"Warning: {peers[0]} is the only peer. It can hide transactions, "
+            f"Warning: {peers[0]} is the only peer. It can hide recent transactions, "
             "because its block filters can't be compared with the ones of others.",
             file=sys.stderr,
         )
@@ -445,12 +445,16 @@ async def watch(
         # Those that we lose are replaced by themselves, as it takes a while to find
         # others that serve filters.
         connected = {(p.host, p.port) for p in synchronizer.peers}
-        missing = [a for a in addresses if a not in connected]
+        missing = [a for a in addresses if a not in connected | synchronizer.liars]
+        if addresses and not (missing or connected or search):
+            raise SyncError("all the nodes served false filters")
         result = await find_peers(missing, network, ask_others=False)
         synchronizer.peers += result.peers
         if search and not synchronizer.peers:
             seeds = await resolve_seeds(network)
-            result = await find_peers(seeds, network, WANTED_PEERS)
+            result = await find_peers(
+                seeds, network, WANTED_PEERS, exclude=synchronizer.liars
+            )
             synchronizer.peers += result.peers
             addresses.extend((p.host, p.port) for p in result.peers)
 

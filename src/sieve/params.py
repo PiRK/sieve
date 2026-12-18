@@ -37,6 +37,10 @@ class Network:
     max_target: int
     # In increasing height order
     checkpoints: tuple[Checkpoint, ...]
+    # The BIP157 filter header of the last checkpoint's block, see getblockfilter. It
+    # proves all the older filters, and lets us find which peer lies about the next
+    # ones. None if it is unknown.
+    last_filter_header: bytes | None
     # None if the difficulty never changes
     asert_anchor: AsertAnchor | None
     # First block to search when the user does not know the birthday of a wallet
@@ -102,6 +106,9 @@ MAINNET = Network(
         (949200, "000000000000000098694560815190dba8bbe2f06c08a7c23837df3c4886cba2"),
         (975611, "00000000000000003b5bb8987d07d211f553b736022d3edde78aca472ddcf048"),
     ),
+    last_filter_header=hash_from_hex(
+        "1b3d6fc0434f793d1361c1c5b6ddf23346d5ddc1549a9ecd9b252cdba2ed2b6e"
+    ),
     asert_anchor=AsertAnchor(661647, 0x1804DAFE, 1605447844),
     default_birthday=661649,
     filter_sizes=(
@@ -126,6 +133,7 @@ TESTNET = Network(
         (1450540, "00000000001085419e7328a2bacaf6216dd913c400f0b7da4bde43a8ebf6ed4e"),
         (1740286, "000000000002ca2f45b12bc8b12dd3bdcac0569ba6ab77a580c562675f8f3220"),
     ),
+    last_filter_header=None,
     asert_anchor=AsertAnchor(1421481, 0x1D00FFFF, 1605445400),
     default_birthday=1450541,
     allow_min_difficulty=True,
@@ -144,6 +152,9 @@ REGTEST = Network(
     max_target=(1 << 255) - 1,
     checkpoints=_checkpoints(
         (0, "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"),
+    ),
+    last_filter_header=hash_from_hex(
+        "485e301e4509d7f0d954bf5b529f3ecef68c5191fd0e635f775c1d0266dc5a2b"
     ),
     asert_anchor=None,
     default_birthday=1,

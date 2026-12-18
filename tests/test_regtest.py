@@ -24,8 +24,9 @@ from mnemonic import Mnemonic
 
 from sieve.chain import ChainStore
 from sieve.discovery import find_peers
+from sieve.gcs import build_filter, filter_header
 from sieve.keys import DEFAULT_ACCOUNT_PATH, Seed
-from sieve.p2p import NODE_NETWORK, NotAvailable, Peer, PeerError
+from sieve.p2p import NODE_NETWORK, FilterHeaders, NotAvailable, Peer, PeerError
 from sieve.params import REGTEST, Checkpoint
 from sieve.primitives import BlockHeader, Transaction, TxOutput
 from sieve.script import encode_address, p2pkh_script
@@ -275,7 +276,7 @@ def test_reorg(node, wallet):
     node.rpc("invalidateblock", block)
     node.generate(4)
     run_sync(wallet, node)
-    height, block_hash = wallet.store.recent_blocks()[-1]
+    height, block_hash, _ = wallet.store.recent_blocks()[-1]
     assert height == wallet.tip_height == old_tip + 2
     assert hash_to_hex(block_hash) == node.rpc("getbestblockhash")
     assert wallet.balance().confirmed == 1000 * SATS
@@ -309,28 +310,34 @@ def counter():
 def test_shared_blocks(node, tmp_path, counter):
     """A wallet only downloads what the others did not need"""
     tip = node.rpc("getblockcount")
+    checkpoint = tip - 10
+    network = with_checkpoints(node, 0, checkpoint)
     recent = new_wallet(tmp_path / "recent", os.urandom(16), height=tip - 4)
+    recent.network = network
     node.rpc("sendtoaddress", recent.address(), 10)
     node.generate(1)
     tip += 1
     run_sync(recent, node, peer_class=counter)
-    assert counter.filters == list(range(tip - 5, tip + 1))
-    assert counter.headers == tip
+    assert counter.filters == list(range(checkpoint + 1, tip + 1))
+    assert counter.headers == tip - checkpoint
     assert recent.balance().confirmed == 10 * SATS
 
     # This one needs older filters
     counter.filters.clear()
     counter.headers = 0
     old = new_wallet(tmp_path / "old", height=2)
+    old.network = network
     run_sync(old, node, peer_class=counter)
-    assert sorted(counter.filters) == list(range(2, tip - 5))
-    assert counter.headers == 0
+    assert sorted(counter.filters) == list(range(2, checkpoint + 1))
+    # Nodes send all the headers that follow, up to 2000
+    assert counter.headers == tip
 
     # And this one needs nothing but the block
     counter.filters.clear()
     copy = Wallet.create(
         tmp_path / "copy", REGTEST, recent.seed("pw"), "pw", birthday_height=1
     )
+    copy.network = network
     run_sync(copy, node, peer_class=counter)
     assert counter.filters == [1]
     assert copy.balance() == recent.balance()
@@ -477,6 +484,9 @@ def with_checkpoints(node, *heights):
         checkpoints=tuple(
             Checkpoint(h, hash_from_hex(node.rpc("getblockhash", h))) for h in heights
         ),
+        last_filter_header=hash_from_hex(
+            node.rpc("getblockfilter", node.rpc("getblockhash", heights[-1]))["header"]
+        ),
     )
 
 
@@ -553,20 +563,190 @@ def test_fork_before_checkpoint(node, wallet, tmp_path):
         node.generate(1)
 
 
-def test_lying_peers(node, wallet, tmp_path):
-    """Payments can't be hidden as long as one peer is honest."""
+class LyingPeer(Peer):
+    """Serves false filters, with the filter headers that match them"""
 
-    class HidingPeer(Peer):
-        """Serves consistent, but wrong filters"""
+    node = None
+    lies: ClassVar[dict[int, bytes]] = {}
+    base = None
 
+    async def get_filter_headers(self, start_height, block_hashes):
+        last = start_height + len(block_hashes) - 1
+        hashes = [
+            hash_from_hex(self.node.rpc("getblockhash", h)) for h in range(1, last)
+        ]
+        real = await super().get_filter_headers(1, [*hashes, block_hashes[-1]])
+        header = self.base or real.prev_header
+        result = []
+        for height, real_hash in enumerate(real.hashes, 1):
+            lie = self.lies.get(height)
+            filter_hash = hash256(lie) if lie is not None else real_hash
+            if height < start_height:
+                header = filter_header(filter_hash, header)
+            else:
+                result.append(filter_hash)
+        return FilterHeaders(header, result)
+
+    async def get_filters(self, start_height, block_hashes):
+        filters = await super().get_filters(start_height, block_hashes)
+        return [self.lies.get(h, f) for h, f in enumerate(filters, start_height)]
+
+
+def filter_without(node, height, script, extra=()):
+    """The filter of a block, if it did not have this script"""
+    block_hash = node.rpc("getblockhash", height)
+    scripts = {bytes.fromhex(s["hex"]) for s in block_script_infos(node, block_hash)}
+    scripts = {s for s in scripts if s[:1] != b"\x6a"}
+    real = build_filter(hash_from_hex(block_hash), scripts)
+    assert real.hex() == node.rpc("getblockfilter", block_hash)["filter"]
+    assert script is None or script in scripts
+    return build_filter(hash_from_hex(block_hash), scripts - {script} | set(extra))
+
+
+def block_script_infos(node, block_hash):
+    for tx in node.rpc("getblock", block_hash, 3)["tx"]:
+        yield from (output["scriptPubKey"] for output in tx["vout"])
+        yield from (i["prevout"]["scriptPubKey"] for i in tx["vin"] if "prevout" in i)
+
+
+@pytest.fixture
+def liar(node, monkeypatch):
+    monkeypatch.setattr(LyingPeer, "node", node)
+    monkeypatch.setattr(LyingPeer, "lies", {})
+    monkeypatch.setattr(LyingPeer, "base", None)
+    return LyingPeer
+
+
+def first_script(wallet):
+    return next(s for s, c, i, _ in wallet.store.scripts() if (c, i) == (0, 0))
+
+
+@pytest.mark.parametrize("lie", ["payment", "spending", "extra", "base", "junk"])
+def test_liar_is_found(node, wallet, tmp_path, liar, caplog, lie):
+    node.rpc("sendtoaddress", wallet.address(), 1000)
+    node.generate(1)
+    run_sync(wallet, node)
+    height = wallet.tip_height
+    script = first_script(wallet)
+    pay(wallet, node, node.rpc("getnewaddress"), None)
+    node.generate(3)
+    run_sync(wallet, node)
+    assert wallet.balance().confirmed == 0
+    liar.lies = {
+        "payment": {height: filter_without(node, height, script)},
+        "spending": {height + 1: filter_without(node, height + 1, script)},
+        # These blocks are empty
+        "extra": {height + 3: filter_without(node, height + 3, None, [b"extra"])},
+        "base": {},
+        "junk": {height: b"\x05junk"},
+    }[lie]
+    if lie == "base":
+        liar.base = b"\x01" * 32
+
+    (tmp_path / "new").mkdir()
+    restored = Wallet.create(
+        tmp_path / "new/w", REGTEST, wallet.seed("pw"), "pw", birthday_height=1
+    )
+    assert run_sync(restored, node, node, peer_class=liar) == 1
+    assert "served a false filter for block" in caplog.text
+    if lie != "base":
+        assert f"for block {next(iter(liar.lies))}," in caplog.text
+    assert restored.history() == wallet.history()
+    with closing(open_chain(restored)) as chain:
+        last_header = chain.filter(height + 3)[0]
+    block_hash = node.rpc("getblockhash", height + 3)
+    real = node.rpc("getblockfilter", block_hash)["header"]
+    assert hash_to_hex(last_header) == real
+    restored.close()
+
+
+def test_false_filters_are_replaced(node, wallet, tmp_path, liar, caplog):
+    """An honest peer is only found after a sync with one that lies"""
+    other = Wallet.create(
+        tmp_path / "other", REGTEST, wallet.seed("pw"), "pw", birthday_height=1
+    )
+    node.rpc("sendtoaddress", wallet.address(), 1000)
+    node.generate(3)
+    height = node.rpc("getblockcount") - 2
+    lie = filter_without(node, height, first_script(wallet))
+    liar.lies = {height: lie}
+    for victim in (wallet, other):
+        run_sync(victim, node, peer_class=liar)
+        assert victim.history() == []
+    assert "false" not in caplog.text
+
+    run_sync(wallet, node)
+    assert f"The filters from block {height} were false" in caplog.text
+    assert wallet.balance().confirmed == 1000 * SATS
+    # The shared filters are right now, so this one has to notice it by itself
+    run_sync(other, node)
+    assert other.history() == wallet.history()
+    other.close()
+
+    # And the liar can't replace them again, with or without new blocks
+    for _ in range(2):
+        caplog.clear()
+        with pytest.raises(SyncError, match="no usable peer"):
+            run_sync(wallet, node, peer_class=liar)
+        assert f"served a false filter for block {height}," in caplog.text
+        assert run_sync(wallet, node, node, peer_class=liar) == 1
+        assert wallet.balance().confirmed == 1000 * SATS
+        node.generate(1)
+
+
+def test_old_filters_are_proved(node, wallet, liar, caplog):
+    """A single peer can't lie about the filters before the last checkpoint"""
+    node.rpc("sendtoaddress", wallet.address(), 1000)
+    node.generate(3)
+    tip = node.rpc("getblockcount")
+    wallet.network = with_checkpoints(node, 0, tip - 1)
+    liar.lies = {tip - 2: filter_without(node, tip - 2, first_script(wallet))}
+    with pytest.raises(SyncError, match="no usable peer"):
+        run_sync(wallet, node, peer_class=liar)
+    assert "served a false filter" in caplog.text
+    # It looks honest if it forgets to change the filter headers of the next blocks
+    caplog.clear()
+    lie_about_headers = LyingPeer.get_filter_headers
+
+    class SmarterPeer(liar):
         async def get_filter_headers(self, start_height, block_hashes):
-            answer = await super().get_filter_headers(start_height, block_hashes)
-            return replace(answer, hashes=[bytes(32), *answer.hashes[1:]])
+            if start_height + len(block_hashes) - 1 >= tip:
+                return await Peer.get_filter_headers(self, start_height, block_hashes)
+            return await lie_about_headers(self, start_height, block_hashes)
 
-    with pytest.raises(FilterConflict, match="disagree"):
-        run_sync(wallet, node, node, peer_class=HidingPeer)
-    with closing(open_chain(wallet)) as chain:
-        assert chain.filter_range() is None
+    with pytest.raises(SyncError, match="no usable peer"):
+        run_sync(wallet, node, peer_class=SmarterPeer)
+    assert "served a false filter" in caplog.text
+    run_sync(wallet, node, node, peer_class=SmarterPeer)
+    assert wallet.balance().confirmed == 1000 * SATS
+
+
+def test_unclear_conflict(node, wallet, liar, monkeypatch):
+    """Stop if the block does not tell who is right"""
+    tip = node.rpc("getblockcount")
+    liar.lies = {tip: filter_without(node, tip, None, [b"extra"])}
+    with monkeypatch.context() as m:
+        m.setattr("sieve.sync.plausible_filters", lambda _, filters: set(filters))
+        with pytest.raises(FilterConflict, match=f"disagree .* block {tip},"):
+            run_sync(wallet, node, node, peer_class=liar)
+        with closing(open_chain(wallet)) as chain:
+            assert chain.filter_range() is None
+        run_sync(wallet, node)
+        with pytest.raises(FilterConflict, match=f"another filter for block {tip} "):
+            run_sync(wallet, node, peer_class=liar)
+
+    # Without this, we can't know who is right about the older filters either
+    wallet.network = replace(REGTEST, last_filter_header=None)
+    liar.base = b"\x01" * 32
+    with pytest.raises(FilterConflict, match="other filters before block 1"):
+        run_sync(wallet, node, peer_class=liar)
+    (wallet.store.path.parent / "blocks/regtest.chain").unlink()
+    with pytest.raises(FilterConflict, match=r"disagree .* before block 1:"):
+        run_sync(wallet, node, node, peer_class=liar)
+
+
+def test_lying_peers(node, wallet, tmp_path):
+    """Other ways to be dishonest"""
 
     class BrokenPeer(Peer):
         """Serves filters that don't match their hashes"""

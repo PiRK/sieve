@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from .serialize import DeserializationError, Reader, hash256
+from .serialize import DeserializationError, Reader, hash256, ser_compact_size
 
 BASIC_FILTER_TYPE = 0
 
@@ -90,3 +90,48 @@ def match_any(filter_: bytes, block_hash: bytes, scripts: Iterable[bytes]) -> bo
             return False
         position = end + 1 + _P
     return False
+
+
+def build_filter(block_hash: bytes, scripts: Iterable[bytes]) -> bytes:
+    """Return the filter of a block that creates or spends exactly these scripts."""
+    elements = {script for script in scripts if script}
+    bits = []
+    last = 0
+    for value in sorted(_hash_scripts(block_hash, elements, len(elements))):
+        quotient, remainder = divmod(value - last, 1 << _P)
+        bits.append("1" * quotient + "0" + format(remainder, f"0{_P}b"))
+        last = value
+    data = "".join(bits)
+    data += "0" * (-len(data) % 8)
+    return (
+        ser_compact_size(len(elements))
+        + int("1" + data, 2).to_bytes(len(data) // 8 + 1, "big")[1:]
+    )
+
+
+def match_all(filter_: bytes, block_hash: bytes, scripts: Iterable[bytes]) -> bool:
+    """Return whether the filter has all these scripts."""
+    r = Reader(filter_)
+    count = r.compact_size()
+    data = r.read(r.remaining)
+    # Each element takes more bits than this
+    if count * _P > len(data) * 8:
+        raise DeserializationError("the block filter is truncated")
+    bits = bin(int.from_bytes(b"\x01" + data, "big"))[3:]
+    values = set()
+    position = value = 0
+    for _ in range(count):
+        end = bits.find("0", position)
+        remainder = bits[end + 1 : end + 1 + _P]
+        if end < 0 or len(remainder) != _P:
+            raise DeserializationError("the block filter is truncated")
+        value += (end - position << _P) + int(remainder, 2)
+        values.add(value)
+        position = end + 1 + _P
+    return values.issuperset(_hash_scripts(block_hash, scripts, count))
+
+
+def _hash_scripts(block_hash: bytes, scripts: Iterable[bytes], count: int) -> list[int]:
+    k0 = int.from_bytes(block_hash[:8], "little")
+    k1 = int.from_bytes(block_hash[8:16], "little")
+    return [siphash(k0, k1, s) * (count * _M) >> 64 for s in scripts if s]

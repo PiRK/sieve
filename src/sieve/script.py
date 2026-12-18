@@ -25,6 +25,10 @@ def p2pkh_script(pubkey: bytes) -> bytes:
     return _script(AddressType.P2PKH, hash160(pubkey))
 
 
+def p2sh_script(redeem_script: bytes) -> bytes:
+    return _script(AddressType.P2SH, hash160(redeem_script))
+
+
 def push(data: bytes) -> bytes:
     if not 1 < len(data) <= 75:
         raise ValueError("only direct pushes of 2 to 75 bytes are supported")

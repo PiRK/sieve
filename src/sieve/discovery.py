@@ -7,7 +7,7 @@ import ipaddress
 import logging
 import random
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Sequence, Set
 from dataclasses import dataclass, field
 
 from .p2p import REQUIRED_SERVICES, NodeAddress, Peer, PeerError
@@ -61,13 +61,14 @@ async def find_peers(
     network: Network,
     wanted: int | None = None,
     ask_others: bool = True,
+    exclude: Set[Address] = frozenset(),
 ) -> SearchResult:
     """Connect to nodes until enough of them serve block filters.
 
     Try these addresses, and the ones that the nodes give if ask_others is set.
     """
-    known = list(dict.fromkeys(addresses))
-    seen = set(known)
+    known = [a for a in dict.fromkeys(addresses) if a not in exclude]
+    seen = {*known, *exclude}
     if ask_others:
         random.shuffle(known)
     # The second one has the addresses given by nodes. They say that they serve filters,

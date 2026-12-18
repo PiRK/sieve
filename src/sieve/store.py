@@ -15,7 +15,7 @@ RECENT_BLOCKS = 100
 
 
 class Store(Database):
-    VERSION = 2
+    VERSION = 3
     SCHEMA = (
         "CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID",
         # scanned_height is the last block where this script was searched
@@ -34,8 +34,13 @@ class Store(Database):
             added_at INTEGER NOT NULL
         ) WITHOUT ROWID""",
         # The last blocks that were searched. The chain is shared with other wallets, so
-        # it can be reorganized while this one is closed.
-        "CREATE TABLE blocks (height INTEGER PRIMARY KEY, hash BLOB NOT NULL)",
+        # it can be reorganized while this one is closed. A filter can also be replaced,
+        # if it was false.
+        """CREATE TABLE blocks (
+            height INTEGER PRIMARY KEY,
+            hash BLOB NOT NULL,
+            filter_header BLOB
+        )""",
     )
 
     @classmethod
@@ -80,13 +85,16 @@ class Store(Database):
 
     # Blocks
 
-    def recent_blocks(self) -> list[tuple[int, bytes]]:
-        """The height and hash of the last blocks that were searched, in order."""
+    def recent_blocks(self) -> list[tuple[int, bytes, bytes | None]]:
+        """The height, hash and filter header of the last blocks that were searched."""
         return self._db.execute("SELECT * FROM blocks ORDER BY height").fetchall()
 
-    def add_recent_blocks(self, first: int, hashes: Sequence[bytes]) -> None:
+    def add_recent_blocks(
+        self, first: int, blocks: Sequence[tuple[bytes, bytes | None]]
+    ) -> None:
         self._db.executemany(
-            "INSERT INTO blocks VALUES (?, ?)", enumerate(hashes, first)
+            "INSERT INTO blocks VALUES (?, ?, ?)",
+            ((height, *block) for height, block in enumerate(blocks, first)),
         )
         self._db.execute(
             "DELETE FROM blocks WHERE height <= (SELECT MAX(height) FROM blocks) - ?",

@@ -8,7 +8,8 @@ import pytest
 from mnemonic import Mnemonic
 
 from sieve import secp256k1
-from sieve.gcs import filter_header, match_any, siphash
+from sieve.evidence import block_scripts, plausible_filters, revealed_script
+from sieve.gcs import build_filter, filter_header, match_all, match_any, siphash
 from sieve.keys import (
     COMMON_ACCOUNT_PATHS,
     HARDENED,
@@ -19,10 +20,12 @@ from sieve.keys import (
     format_path,
     parse_path,
 )
-from sieve.params import MAINNET, NETWORKS, AsertAnchor
+from sieve.params import MAINNET, NETWORKS, REGTEST, AsertAnchor
 from sieve.pow import asert_bits, bits_to_target, target_to_bits, work
 from sieve.primitives import (
+    NULL_HASH,
     Block,
+    BlockHeader,
     OutPoint,
     Transaction,
     TxInput,
@@ -35,6 +38,8 @@ from sieve.script import (
     encode_address,
     may_carry_tokens,
     p2pkh_script,
+    p2sh_script,
+    push,
 )
 from sieve.serialize import (
     DeserializationError,
@@ -92,6 +97,10 @@ def test_block_filters(vector):
         o.script for tx in block.txs for o in tx.outputs if o.script[:1] != b"\x6a"
     }
     scripts.discard(b"")
+    assert build_filter(block.header.hash, scripts) == filter_
+    assert match_all(filter_, block.header.hash, scripts)
+    assert not match_all(filter_, block.header.hash, {*scripts, b"not there"})
+    assert block_scripts(block).certain <= scripts
     for script in scripts:
         assert match_any(filter_, block.header.hash, [script])
         assert match_any(filter_, block.header.hash, [b"not there", script])
@@ -165,6 +174,7 @@ def test_checkpoints_are_sorted():
             # The headers after the last checkpoint need the ASERT difficulty
             assert heights[-1] > network.asert_anchor.height
         assert network.default_birthday >= network.first_height
+    assert MAINNET.last_filter_header and REGTEST.last_filter_header
 
 
 @pytest.mark.parametrize(
@@ -371,3 +381,71 @@ def test_match_speed():
 
 def test_mainnet_anchor():
     assert MAINNET.asert_anchor.bits == 402971390
+
+
+SIGNATURE = b"\x41" * 65
+# As a script, this one starts with a push that is too long
+PUBKEY = b"\x02\x01\x01\x4b" + bytes(29)
+
+
+def test_revealed_script():
+    redeem_script = b"\x21" + PUBKEY + b"\xac"
+    assert revealed_script(push(SIGNATURE) + push(PUBKEY)) == p2pkh_script(PUBKEY)
+    p2sh = push(SIGNATURE) + push(redeem_script)
+    assert revealed_script(p2sh) == p2sh_script(redeem_script)
+    assert revealed_script(b"\x51" + push(b"\x75\x51")) == p2sh_script(b"\x75\x51")
+    for uncertain in (
+        b"",
+        # Bare public key, and bare multisig
+        push(SIGNATURE),
+        b"\x00" + push(SIGNATURE) * 2,
+        # This can be a public key or a script: it pushes 2 bytes and drops them
+        push(SIGNATURE) + push(b"\x02\x01\x01\x75" + b"\x61" * 29),
+        # No signature
+        push(b"\x01\x02") + push(PUBKEY),
+        # Not only pushes, or truncated
+        push(SIGNATURE) + b"\x75" + push(PUBKEY),
+        push(SIGNATURE) + push(PUBKEY)[:-1],
+        # Can't be a script
+        push(SIGNATURE) + push(b"\x05\x01"),
+    ):
+        assert revealed_script(uncertain) is None
+
+
+def test_plausible_filters():
+    def spend(txid, script):
+        return TxInput(OutPoint(txid, 0), script)
+
+    coinbase = Transaction(
+        (TxInput(OutPoint(NULL_HASH, 0xFFFFFFFF), b"\x01\x65"),),
+        (TxOutput(1, b"miner"), TxOutput(0, b"\x6adata"), TxOutput(1, b"")),
+    )
+    parent = Transaction(
+        (spend(b"\x01" * 32, push(SIGNATURE) + push(PUBKEY)),), (TxOutput(5, b"out"),)
+    )
+    child = Transaction((spend(parent.txid, push(SIGNATURE)),), (TxOutput(4, b"last"),))
+    unclear = Transaction((spend(b"\x02" * 32, push(SIGNATURE)),), ())
+    ours = p2pkh_script(PUBKEY)
+    right = {b"miner", b"out", b"last", ours}
+
+    def judge(txs, *sets_of_scripts):
+        block = Block(BlockHeader(1, NULL_HASH, NULL_HASH, 0, 0, 0), tuple(txs))
+        block_hash = block.header.hash
+        filters = {
+            i: s if isinstance(s, bytes) else build_filter(block_hash, s)
+            for i, s in enumerate(sets_of_scripts)
+        }
+        return plausible_filters(block, filters)
+
+    clear = (coinbase, child, parent)
+    assert judge(clear, right, right - {b"out"}) == {0}
+    assert judge(clear, right - {b"last"}, right) == {1}
+    # A hidden spending, a wrong script, or data that is not a filter
+    assert judge(clear, right, right - {ours}) == {0}
+    assert judge(clear, right | {b"more"}, right, right - {ours}) == {1}
+    assert judge(clear, right, b"", b"\x00", b"\xfe\xff\xff\xff\xff", b"\x04abc") == {0}
+    assert judge(clear, right - {b"miner"}, set()) == set()
+    # Here the spent script is unknown, but the rest still has to be right
+    bare = right | {b"bare"}
+    assert judge((*clear, unclear), bare, right) == {0, 1}
+    assert judge((*clear, unclear), bare, right - {ours}, right - {b"out"}) == {0}

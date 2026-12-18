@@ -1,8 +1,9 @@
 """The block headers and filters, shared by all the wallets of a network.
 
-The headers start at a checkpoint, and the filters at the birthday of the oldest
-wallet. The filters are kept so that new addresses, or other wallets, can be searched
-in past blocks without downloading them again.
+The headers start at a checkpoint. The filters start at the birthday of the oldest
+wallet, or just after the last checkpoint if it is earlier. They are kept so that new
+addresses, or other wallets, can be searched in past blocks without downloading them
+again.
 """
 
 from __future__ import annotations
@@ -99,6 +100,22 @@ class ChainStore(Database):
             "SELECT MIN(height), MAX(height) FROM filters"
         ).fetchone()
         return None if first is None else (first, last)
+
+    def block_states(self, first: int, last: int) -> list[tuple[bytes, bytes | None]]:
+        """The block hashes and the filter headers, when there is a filter.
+
+        Two chains with the same state at some height have the same blocks and filters
+        up to there.
+        """
+        return self._db.execute(
+            "SELECT hash, filter_header FROM headers LEFT JOIN filters USING (height) "
+            "WHERE height BETWEEN ? AND ? ORDER BY height",
+            (first, last),
+        ).fetchall()
+
+    def remove_filters(self, first: int) -> None:
+        """Remove the filters from this height."""
+        self._db.execute("DELETE FROM filters WHERE height >= ?", (first,))
 
     def filter(self, height: int) -> tuple[bytes, bytes]:
         """The filter header and the filter of a block."""

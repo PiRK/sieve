@@ -58,8 +58,8 @@ def wallet_state(wallet):
 
 
 def add_headers(wallet, first, count):
-    hashes = [next(_counter).to_bytes(32) for _ in range(count)]
-    wallet.store.add_recent_blocks(first, hashes)
+    blocks = [(next(_counter).to_bytes(32), None) for _ in range(count)]
+    wallet.store.add_recent_blocks(first, blocks)
 
 
 def my_script(wallet, chain=0, index=0):
