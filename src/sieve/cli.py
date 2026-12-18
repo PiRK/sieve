@@ -1,0 +1,356 @@
+"""Command line interface."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import getpass
+import logging
+import os
+import sys
+import time
+from collections.abc import Callable
+from contextlib import closing
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from .keys import (
+    InvalidSeedPhrase,
+    WrongPassword,
+    generate_seed_phrase,
+    normalize_seed_phrase,
+)
+from .p2p import Peer, PeerError, probe, resolve_seeds
+from .params import NETWORKS, Network
+from .serialize import hash_to_hex
+from .store import StoreError
+from .sync import SyncError, Synchronizer
+from .wallet import DEFAULT_FEE_RATE, PaymentError, Wallet
+
+SATS_PER_XEC = 100
+# Enough to notice a peer that lies about filters
+WANTED_PEERS = 3
+
+
+class UsageError(Exception):
+    pass
+
+
+def format_xec(sats: int) -> str:
+    return f"{Decimal(sats) / SATS_PER_XEC:,.2f} XEC"
+
+
+def parse_xec(text: str) -> int:
+    try:
+        sats = Decimal(text.replace(",", "")) * SATS_PER_XEC
+    except InvalidOperation as e:
+        raise UsageError(f"{text} is not a valid amount") from e
+    if not sats.is_finite() or sats <= 0 or sats != int(sats):
+        raise UsageError("the amount must be positive, with at most 2 decimals")
+    return int(sats)
+
+
+def parse_peer(text: str, network: Network) -> tuple[str, int]:
+    """Accept host, host:port, an IPv6 address or [IPv6 address]:port"""
+    host, separator, port = text.rpartition(":")
+    if text.startswith("[") and text.endswith("]"):
+        return text[1:-1], network.port
+    if not separator or (":" in host and not host.startswith("[")):
+        return text, network.port
+    if not port.isdecimal() or not 0 < int(port) < 65536:
+        raise UsageError(f"invalid peer address: {text}")
+    return host.strip("[]"), int(port)
+
+
+def ask_password(confirm: bool = False) -> str:
+    if (password := os.environ.get("SIEVE_PASSWORD")) is not None:
+        return password
+    password = getpass.getpass("Password: ")
+    if confirm and getpass.getpass("Repeat the password: ") != password:
+        raise UsageError("the passwords are different")
+    return password
+
+
+def ask_new_password() -> str:
+    password = ask_password(confirm=True)
+    if not password:
+        raise UsageError("the password can't be empty")
+    return password
+
+
+def show_progress(step: str, done: int, total: int) -> None:
+    if sys.stderr.isatty():
+        end = "\r" if done < total else "\n"
+        print(f"Downloading {step}: {done}/{total}\x1b[K", end=end, file=sys.stderr)
+
+
+async def connect(args: argparse.Namespace, network: Network) -> list[Peer]:
+    if args.peer:
+        addresses = [parse_peer(p, network) for p in args.peer]
+        peers, unsuitable = await probe(addresses, network)
+    else:
+        addresses = await resolve_seeds(network)
+        peers, unsuitable = await probe(addresses, network, WANTED_PEERS)
+    if not peers:
+        raise UsageError(
+            f"none of the {len(addresses)} nodes tried serves block filters "
+            f"({len(unsuitable)} answered). Use --peer with a node that runs with "
+            "-blockfilterindex=1 -peerblockfilters=1"
+        )
+    if len(peers) == 1:
+        print(
+            f"Warning: {peers[0]} is the only peer. It can hide transactions, "
+            "because its block filters can't be compared with the ones of others.",
+            file=sys.stderr,
+        )
+    return peers
+
+
+async def sync_wallet(args: argparse.Namespace, wallet: Wallet) -> Synchronizer:
+    """Sync, and return the synchronizer with its connections still open."""
+    peers = await connect(args, wallet.network)
+    synchronizer = Synchronizer(wallet, peers, show_progress)
+    try:
+        await synchronizer.sync()
+        # Our payments may have been forgotten by the nodes, or never received.
+        for tx in wallet.unconfirmed_txs():
+            await synchronizer.broadcast(tx)
+    except BaseException:
+        await synchronizer.close()
+        raise
+    return synchronizer
+
+
+# Commands
+
+
+def cmd_create(args: argparse.Namespace) -> None:
+    password = ask_new_password()
+    seed_phrase = generate_seed_phrase()
+    with closing(
+        Wallet.create(
+            args.wallet,
+            NETWORKS[args.network],
+            seed_phrase,
+            password,
+            birthday_time=int(time.time()),
+        )
+    ) as wallet:
+        print(f"Created {args.wallet}\n")
+        print("Write down this seed phrase, it is the only backup of the wallet:\n")
+        print(f"    {seed_phrase}\n")
+        print(f"Address: {wallet.address()}")
+
+
+def cmd_restore(args: argparse.Namespace) -> None:
+    network = NETWORKS[args.network]
+    phrase = os.environ.get("SIEVE_SEED_PHRASE") or getpass.getpass("Seed phrase: ")
+    seed_phrase = normalize_seed_phrase(phrase)
+    birthday_time = birthday_height = None
+    first_height = network.checkpoints[0].height + 1
+    if args.birthday is None:
+        birthday_height = first_height
+    elif args.birthday.isdecimal():
+        birthday_height = int(args.birthday)
+    else:
+        try:
+            date = datetime.strptime(args.birthday, "%Y-%m-%d").replace(tzinfo=UTC)
+        except ValueError as e:
+            raise UsageError("the birthday must be a height or YYYY-MM-DD") from e
+        birthday_time = int(date.timestamp())
+    if birthday_height is not None and birthday_height < first_height:
+        raise UsageError(f"blocks before height {first_height} are not supported")
+    Wallet.create(
+        args.wallet,
+        network,
+        seed_phrase,
+        ask_new_password(),
+        birthday_time=birthday_time,
+        birthday_height=birthday_height,
+    ).close()
+    print(f"Restored {args.wallet}. Run the sync command to find its transactions.")
+
+
+def cmd_address(args: argparse.Namespace) -> None:
+    with closing(Wallet.open(args.wallet)) as wallet:
+        print(wallet.address())
+
+
+def print_balance(wallet: Wallet) -> None:
+    balance = wallet.balance()
+    print(f"Balance:      {format_xec(balance.confirmed)}")
+    for label, sats in (
+        ("Unconfirmed: ", balance.unconfirmed),
+        ("Immature:    ", balance.immature),
+        ("Token coins: ", balance.token_locked),
+    ):
+        if sats:
+            print(f"{label} {format_xec(sats)}")
+
+
+def cmd_balance(args: argparse.Namespace) -> None:
+    with closing(Wallet.open(args.wallet)) as wallet:
+        print_balance(wallet)
+
+
+def cmd_history(args: argparse.Namespace) -> None:
+    with closing(Wallet.open(args.wallet)) as wallet:
+        for entry in wallet.history():
+            status = "pending" if entry.height is None else str(entry.height)
+            amount = format_xec(entry.delta_sats)
+            print(f"{status:>8}  {amount:>24}  {hash_to_hex(entry.txid)}")
+
+
+def cmd_sync(args: argparse.Namespace) -> None:
+    async def run() -> None:
+        with closing(Wallet.open(args.wallet)) as wallet:
+            synchronizer = await sync_wallet(args, wallet)
+            await synchronizer.close()
+            heights = wallet.store.header_range()
+            assert heights is not None
+            print(f"Block height: {heights[1]}")
+            print_balance(wallet)
+
+    asyncio.run(run())
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    async def run() -> None:
+        with closing(Wallet.open(args.wallet)) as wallet:
+            sats = None if args.amount == "max" else parse_xec(args.amount)
+            # Don't risk spending coins that were already spent with the same seed
+            synchronizer = await sync_wallet(args, wallet)
+            try:
+                payment = wallet.build_payment(args.address, sats, args.fee_rate)
+                sent = sum(c.output.sats for c in payment.coins) - payment.fee
+                if sats is None:
+                    sats = sent
+                print(f"To:     {args.address}")
+                print(f"Amount: {format_xec(sats)}")
+                print(f"Fee:    {format_xec(payment.fee)}")
+                if not args.yes and input("Send? [y/N] ").strip().lower() != "y":
+                    print("Cancelled")
+                    return
+                tx = wallet.sign(payment, ask_password())
+                # Saved first: if we crash while broadcasting, the coins must not be
+                # used for another payment. Each sync broadcasts it again.
+                with wallet.store.transaction():
+                    wallet.add_unconfirmed_tx(tx)
+                count = await synchronizer.broadcast(tx)
+                print(f"Sent to {count} peers: {hash_to_hex(tx.txid)}")
+            finally:
+                await synchronizer.close()
+
+    asyncio.run(run())
+
+
+def cmd_peers(args: argparse.Namespace) -> None:
+    async def run() -> None:
+        network = NETWORKS[args.network]
+        addresses = (
+            [parse_peer(p, network) for p in args.peer]
+            if args.peer
+            else await resolve_seeds(network)
+        )
+        suitable, unsuitable = await probe(addresses, network)
+        for peer in suitable:
+            print(f"{peer}  {peer.user_agent}  height {peer.start_height}")
+            await peer.close()
+        print(
+            f"{len(addresses)} nodes: {len(suitable) + len(unsuitable)} reachable, "
+            f"{len(suitable)} with block filters"
+        )
+
+    asyncio.run(run())
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sieve", description="A compact block filter wallet for eCash"
+    )
+    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument(
+        "-w",
+        "--wallet",
+        type=Path,
+        default=Path("wallet.sieve"),
+        help="the wallet file (default: %(default)s)",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def add(
+        name: str,
+        function: Callable[[argparse.Namespace], None],
+        help_: str,
+        network: bool = False,
+        peers: bool = False,
+    ) -> argparse.ArgumentParser:
+        command = commands.add_parser(name, help=help_, description=help_)
+        command.set_defaults(function=function)
+        if network:
+            command.add_argument("--network", choices=NETWORKS, default="mainnet")
+        if peers:
+            command.add_argument(
+                "--peer",
+                action="append",
+                metavar="HOST[:PORT]",
+                help="connect only to this node. Can be used several times",
+            )
+        return command
+
+    add("create", cmd_create, "create a wallet with a new seed phrase", network=True)
+    restore = add(
+        "restore", cmd_restore, "create a wallet from a seed phrase", network=True
+    )
+    restore.add_argument(
+        "--birthday",
+        metavar="HEIGHT|YYYY-MM-DD",
+        help="don't search transactions before this. The sync is much faster with it",
+    )
+    add("address", cmd_address, "show an unused receiving address")
+    add("balance", cmd_balance, "show the balance, as of the last sync")
+    add("history", cmd_history, "list the transactions, as of the last sync")
+    add("sync", cmd_sync, "find the new transactions", peers=True)
+    send = add("send", cmd_send, "send a payment", peers=True)
+    send.add_argument("address")
+    send.add_argument("amount", help="the amount in XEC, or max")
+    send.add_argument(
+        "--fee-rate",
+        type=float,
+        default=DEFAULT_FEE_RATE,
+        help="in satoshis per byte (default: %(default)s)",
+    )
+    send.add_argument("--yes", action="store_true", help="don't ask to confirm")
+    add(
+        "peers",
+        cmd_peers,
+        "look for nodes that serve block filters",
+        network=True,
+        peers=True,
+    )
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING,
+        format="%(levelname)s: %(message)s",
+    )
+    try:
+        args.function(args)
+    except (
+        InvalidSeedPhrase,
+        PaymentError,
+        PeerError,
+        StoreError,
+        SyncError,
+        UsageError,
+        WrongPassword,
+        # InvalidAddress and other invalid parameters
+        ValueError,
+    ) as e:
+        sys.exit(f"Error: {e}")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("Interrupted")

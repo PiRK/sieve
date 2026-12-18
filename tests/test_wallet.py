@@ -1,0 +1,261 @@
+"""Tests of the wallet with made-up transactions."""
+
+import itertools
+import stat
+
+import pytest
+
+from sieve import secp256k1
+from sieve.keys import InvalidSeedPhrase, WrongPassword, normalize_seed_phrase
+from sieve.params import REGTEST
+from sieve.primitives import (
+    NULL_HASH,
+    BlockHeader,
+    OutPoint,
+    Transaction,
+    TxInput,
+    TxOutput,
+)
+from sieve.script import decode_address, encode_address, p2pkh_script
+from sieve.store import StoreError
+from sieve.wallet import DUST_SATS, GAP_LIMIT, PaymentError, Wallet
+
+PHRASE = "abandon " * 11 + "about"
+OTHER_SCRIPT = p2pkh_script(b"\x02" * 33)
+OTHER_ADDRESS = encode_address("ecregtest", OTHER_SCRIPT)
+_counter = itertools.count(1)
+
+
+@pytest.fixture
+def wallet(tmp_path):
+    wallet = Wallet.create(tmp_path / "w", REGTEST, PHRASE, "pw", birthday_height=1)
+    add_headers(wallet, 0, 200)
+    yield wallet
+    wallet.close()
+
+
+def add_headers(wallet, first, count):
+    wallet.store.add_headers(
+        first,
+        [
+            BlockHeader(1, NULL_HASH, next(_counter).to_bytes(32), 0, 0, 0)
+            for _ in range(count)
+        ],
+    )
+
+
+def my_script(wallet, chain=0, index=0):
+    return next(s for s, c, i, _ in wallet.store.scripts() if (c, i) == (chain, index))
+
+
+def fund(wallet, sats, height=100, script=None, extra_outputs=()):
+    tx = Transaction(
+        (TxInput(OutPoint(next(_counter).to_bytes(32), 0)),),
+        (TxOutput(sats, script or my_script(wallet)), *extra_outputs),
+    )
+    if height is None:
+        wallet.add_unconfirmed_tx(tx)
+    else:
+        wallet.add_block_txs([tx], height)
+    return tx
+
+
+def pay(wallet, sats, fee_rate=1.0):
+    payment = wallet.build_payment(OTHER_ADDRESS, sats, fee_rate)
+    return payment, wallet.sign(payment, "pw")
+
+
+def check_signatures(payment, tx):
+    for i, coin in enumerate(payment.coins):
+        script = tx.inputs[i].script
+        sig, hash_type, pubkey = script[1:65], script[65], script[67:]
+        assert (script[0], hash_type, script[66], len(pubkey)) == (65, 0x41, 33, 33)
+        assert p2pkh_script(pubkey) == coin.output.script
+        msg_hash = tx.signature_hash(i, coin.output.script, coin.output.sats)
+        assert secp256k1.schnorr_verify(pubkey, sig, msg_hash)
+
+
+def test_file(tmp_path):
+    path = tmp_path / "w"
+    Wallet.create(path, REGTEST, PHRASE, "pw").close()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert b"abandon" not in path.read_bytes()
+    with pytest.raises(StoreError, match="already exists"):
+        Wallet.create(path, REGTEST, PHRASE, "pw")
+    wallet = Wallet.open(path)
+    assert wallet.seed_phrase("pw") == PHRASE
+    with pytest.raises(WrongPassword):
+        wallet.seed_phrase("PW")
+    wallet.close()
+    with pytest.raises(StoreError, match="no wallet"):
+        Wallet.open(tmp_path / "missing")
+    (tmp_path / "junk").write_bytes(b"not a database" * 100)
+    with pytest.raises(StoreError, match="not a wallet"):
+        Wallet.open(tmp_path / "junk")
+
+
+def test_seed_phrase():
+    assert normalize_seed_phrase("  ABANDON " + "abandon\n" * 10 + "about ") == PHRASE
+    for bad in ("abandon " * 12, "abandon", "", "sieve " * 12):
+        with pytest.raises(InvalidSeedPhrase):
+            normalize_seed_phrase(bad)
+
+
+def test_address_changes_after_use(wallet):
+    first = wallet.address()
+    assert decode_address("ecregtest", first) == my_script(wallet)
+    fund(wallet, 1000)
+    assert wallet.address() != first
+    assert decode_address("ecregtest", wallet.address()) == my_script(wallet, 0, 1)
+
+
+def test_gap_limit(wallet):
+    def count(chain):
+        return sum(c == chain for _, c, _, _ in wallet.store.scripts())
+
+    assert count(0) == count(1) == 2 * GAP_LIMIT
+    for index in (5, 25, 45):
+        fund(wallet, 1000, script=my_script(wallet, 0, index))
+        assert count(0) >= index + 1 + GAP_LIMIT
+    assert count(1) == 2 * GAP_LIMIT
+
+
+def test_payment_with_change(wallet):
+    fund(wallet, 100_000)
+    fund(wallet, 50_000)
+    payment, tx = pay(wallet, 20_000)
+    check_signatures(payment, tx)
+    # Only the largest coin is needed
+    assert len(tx.inputs) == 1
+    assert payment.fee == len(tx.serialize())
+    assert sorted(o.sats for o in tx.outputs) == [20_000, 80_000 - payment.fee]
+    change = next(o for o in tx.outputs if o.script != OTHER_SCRIPT)
+    assert change.script == my_script(wallet, 1, 0)
+
+    wallet.add_unconfirmed_tx(tx)
+    # Our own change can be spent immediately
+    assert wallet.balance().unconfirmed == change.sats
+    assert wallet.balance().confirmed == 50_000
+    assert wallet.history()[-1].delta_sats == -20_000 - payment.fee
+    second, tx2 = pay(wallet, 60_000)
+    check_signatures(second, tx2)
+    assert tx2.inputs[0].prevout.txid == tx.txid
+
+    wallet.add_block_txs([tx], 150)
+    assert wallet.balance().unconfirmed == 0
+
+
+def test_payment_amounts(wallet):
+    fund(wallet, 10_000)
+    payment, tx = pay(wallet, None)
+    assert payment.fee == len(tx.serialize())
+    assert [o.sats for o in tx.outputs] == [10_000 - payment.fee]
+    everything = tx.outputs[0].sats
+    pay(wallet, everything)
+    with pytest.raises(PaymentError, match="not enough"):
+        pay(wallet, everything + 1)
+    with pytest.raises(PaymentError, match="minimum"):
+        pay(wallet, DUST_SATS - 1)
+    # Change below the dust limit goes to the fee
+    payment, tx = pay(wallet, everything - 100)
+    assert len(tx.outputs) == 1
+    assert payment.fee == 10_000 - (everything - 100)
+    for rate in (0, 0.5, 1000, float("nan")):
+        with pytest.raises(PaymentError, match="fee rate"):
+            pay(wallet, 1000, rate)
+    payment, tx = pay(wallet, 1000, 2.5)
+    assert payment.fee >= 2.5 * len(tx.serialize())
+
+
+def test_payment_size_limit(wallet):
+    for _ in range(750):
+        wallet._add_tx(
+            Transaction(
+                (TxInput(OutPoint(next(_counter).to_bytes(32), 0)),),
+                (TxOutput(1000, my_script(wallet)),),
+            ),
+            100,
+        )
+    with pytest.raises(PaymentError, match="too large"):
+        pay(wallet, None)
+
+
+def test_unspendable_coins(wallet):
+    with pytest.raises(PaymentError, match="not enough"):
+        pay(wallet, 1000)
+    # Received, but could still be double spent
+    fund(wallet, 10_000, height=None)
+    # May carry tokens
+    fund(wallet, 20_000, extra_outputs=[TxOutput(0, b"\x6a\x04SLP\x00\x01\x01")])
+    balance = wallet.balance()
+    assert (balance.confirmed, balance.unconfirmed, balance.token_locked) == (
+        0,
+        10_000,
+        20_000,
+    )
+    with pytest.raises(PaymentError, match="not enough"):
+        pay(wallet, 1000)
+
+
+def test_coinbase_maturity(wallet):
+    coinbase = Transaction(
+        (TxInput(OutPoint(NULL_HASH, 0xFFFFFFFF), b"\x01\x65"),),
+        (TxOutput(5000, my_script(wallet)),),
+    )
+    # The tip is at height 199, so the next block is at 200
+    wallet.add_block_txs([coinbase], 101)
+    assert wallet.balance().immature == 5000
+    add_headers(wallet, 200, 1)
+    assert wallet.balance().confirmed == 5000
+    pay(wallet, 1000)
+    # It can't be in another block
+    wallet.disconnect_blocks(100)
+    assert wallet.balance().confirmed == wallet.balance().immature == 0
+    assert wallet.history() == []
+
+
+def test_block_order_is_not_chronological(wallet):
+    """A child can come before its parent in a block."""
+    parent = Transaction(
+        (TxInput(OutPoint(b"\x07" * 32, 0)),), (TxOutput(9000, my_script(wallet)),)
+    )
+    child = Transaction(
+        (TxInput(OutPoint(parent.txid, 0)),), (TxOutput(8000, OTHER_SCRIPT),)
+    )
+    unrelated = Transaction(
+        (TxInput(OutPoint(b"\x08" * 32, 0)),), (TxOutput(1, OTHER_SCRIPT),)
+    )
+    wallet.add_block_txs([child, unrelated, parent], 100)
+    assert wallet.coins() == []
+    assert [e.delta_sats for e in wallet.history()] == [9000, -9000]
+
+
+def test_double_spend(wallet):
+    """A pending payment and its descendants are dropped if its coin is spent."""
+    funding = fund(wallet, 100_000)
+    _, tx = pay(wallet, 20_000)
+    wallet.add_unconfirmed_tx(tx)
+    _, child = pay(wallet, 30_000)
+    wallet.add_unconfirmed_tx(child)
+    other = Transaction(
+        (TxInput(OutPoint(funding.txid, 0)),), (TxOutput(90_000, OTHER_SCRIPT),)
+    )
+    with pytest.raises(PaymentError, match="already spent"):
+        wallet.add_unconfirmed_tx(other)
+    wallet.add_block_txs([other], 150)
+    assert {e.txid for e in wallet.history()} == {funding.txid, other.txid}
+    wallet.reload()
+    assert wallet.coins() == []
+
+
+def test_state_survives_reload(wallet):
+    fund(wallet, 100_000)
+    _, tx = pay(wallet, 20_000)
+    wallet.add_unconfirmed_tx(tx)
+    _, child = pay(wallet, 30_000)
+    wallet.add_unconfirmed_tx(child)
+    before = wallet.balance(), wallet.history(), wallet.address()
+    wallet.reload()
+    assert (wallet.balance(), wallet.history(), wallet.address()) == before
+    # Parents are broadcast first
+    assert wallet.unconfirmed_txs() == [tx, child]

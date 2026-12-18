@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sieve-wallet"
+version = "0.1.0.dev0"
+description = "A compact block filter (BIP157/158) wallet for eCash"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    # Authenticated encryption of the seed. All elliptic curve operations use
+    # libsecp256k1, see src/sieve/secp256k1.py
+    "cryptography>=42",
+    "mnemonic>=0.21",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff", "mypy"]
+
+[project.scripts]
+sieve = "sieve.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+sieve = ["_lib/*", "py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = ["regtest: needs a Bitcoin ABC node (set BITCOIND to its path)"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "C4", "SIM", "RUF", "PIE", "RET"]
+ignore = ["RET504", "SIM108"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+packages = ["sieve"]
+strict = true
