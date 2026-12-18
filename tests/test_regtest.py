@@ -345,7 +345,7 @@ def test_cli(node, tmp_path):
 
     peer = f"--peer=127.0.0.1:{node.port}"
     created = sieve("create", "--network=regtest")
-    phrase = created.split("backup of the wallet:")[1].split("Address")[0].strip()
+    phrase = created.split("Seed phrase:")[1].splitlines()[0].strip()
     address = sieve("address").strip()
     assert address in created
     sieve("create", "--network=regtest", error="already exists")

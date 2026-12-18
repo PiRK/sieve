@@ -24,10 +24,15 @@ libsecp256k1 with eCash's Schnorr signatures:
     sieve address
     sieve send ecash:q... 1000 --peer my.node:8333
     sieve restore --birthday 2026-01-31
+    sieve seed
     sieve peers
 
 The wallet is stored in `wallet.sieve`, see `sieve --help` to change that. Without
 `--peer`, the nodes are found with the DNS seeds.
+
+The backup of a wallet is its seed phrase. Write it down with the birthday, which
+makes restoring much faster. `sieve create` shows both, and `sieve seed` shows them
+again.
 
 Nodes only serve block filters with these options, which are off by default:
 

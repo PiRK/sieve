@@ -2,10 +2,11 @@
 
 import itertools
 import stat
+from datetime import UTC, date, datetime
 
 import pytest
 
-from sieve import secp256k1
+from sieve import cli, secp256k1
 from sieve.keys import InvalidSeedPhrase, WrongPassword, normalize_seed_phrase
 from sieve.params import REGTEST
 from sieve.primitives import (
@@ -259,3 +260,38 @@ def test_state_survives_reload(wallet):
     assert (wallet.balance(), wallet.history(), wallet.address()) == before
     # Parents are broadcast first
     assert wallet.unconfirmed_txs() == [tx, child]
+
+
+def run_cli(monkeypatch, capsys, path, *args, **env):
+    for name, value in {"SIEVE_PASSWORD": "pw", **env}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("sys.argv", ["sieve", "-w", str(path), *args])
+    cli.main()
+    return capsys.readouterr().out
+
+
+def backup(output):
+    lines = [line.strip().partition(":") for line in output.splitlines()]
+    fields = {name: value.strip() for name, _, value in lines}
+    return fields["Seed phrase"], fields["Birthday"]
+
+
+def test_seed_command(tmp_path, monkeypatch, capsys):
+    def sieve(name, *args, **env):
+        return run_cli(monkeypatch, capsys, tmp_path / name, *args, **env)
+
+    before = datetime.now(UTC).date()
+    created = sieve("w", "create")
+    phrase, birthday = backup(created)
+    assert before <= date.fromisoformat(birthday) <= datetime.now(UTC).date()
+    assert normalize_seed_phrase(phrase) == phrase
+    assert backup(sieve("w", "seed")) == (phrase, birthday)
+    with pytest.raises(SystemExit, match="wrong password"):
+        sieve("w", "seed", SIEVE_PASSWORD="wrong")
+    assert phrase not in capsys.readouterr().out
+
+    # The birthday is shown in a format that the restore command accepts
+    for i, value in enumerate((birthday, "800000")):
+        sieve(f"r{i}", "restore", "--birthday", value, SIEVE_SEED_PHRASE=phrase)
+        assert backup(sieve(f"r{i}", "seed")) == (phrase, value)
+        assert sieve(f"r{i}", "address") == sieve("w", "address")

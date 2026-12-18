@@ -125,6 +125,22 @@ async def sync_wallet(args: argparse.Namespace, wallet: Wallet) -> Synchronizer:
 # Commands
 
 
+def print_backup(wallet: Wallet, seed_phrase: str) -> None:
+    print(f"    Seed phrase: {seed_phrase}")
+    if birthday := format_birthday(wallet):
+        print(f"    Birthday:    {birthday}")
+    print("\nThe birthday is not secret. It makes restoring the wallet much faster.")
+
+
+def format_birthday(wallet: Wallet) -> str | None:
+    """Return the birthday in the format of the restore command."""
+    if (height := wallet.store.get_int("birthday_height")) is not None:
+        return str(height)
+    if (time_ := wallet.store.get_int("birthday_time")) is not None:
+        return datetime.fromtimestamp(time_, UTC).strftime("%Y-%m-%d")
+    return None
+
+
 def cmd_create(args: argparse.Namespace) -> None:
     password = ask_new_password()
     seed_phrase = generate_seed_phrase()
@@ -138,9 +154,9 @@ def cmd_create(args: argparse.Namespace) -> None:
         )
     ) as wallet:
         print(f"Created {args.wallet}\n")
-        print("Write down this seed phrase, it is the only backup of the wallet:\n")
-        print(f"    {seed_phrase}\n")
-        print(f"Address: {wallet.address()}")
+        print("Write this down, and keep it secret. It is the backup of the wallet:\n")
+        print_backup(wallet, seed_phrase)
+        print(f"\nAddress: {wallet.address()}")
 
 
 def cmd_restore(args: argparse.Namespace) -> None:
@@ -170,6 +186,13 @@ def cmd_restore(args: argparse.Namespace) -> None:
         birthday_height=birthday_height,
     ).close()
     print(f"Restored {args.wallet}. Run the sync command to find its transactions.")
+
+
+def cmd_seed(args: argparse.Namespace) -> None:
+    with closing(Wallet.open(args.wallet)) as wallet:
+        seed_phrase = wallet.seed_phrase(ask_password())
+        print("Anyone who sees this seed phrase can spend your money:\n")
+        print_backup(wallet, seed_phrase)
 
 
 def cmd_address(args: argparse.Namespace) -> None:
@@ -308,6 +331,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="HEIGHT|YYYY-MM-DD",
         help="don't search transactions before this. The sync is much faster with it",
     )
+    add("seed", cmd_seed, "show the seed phrase and birthday, to back them up")
     add("address", cmd_address, "show an unused receiving address")
     add("balance", cmd_balance, "show the balance, as of the last sync")
     add("history", cmd_history, "list the transactions, as of the last sync")
