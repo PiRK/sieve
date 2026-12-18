@@ -32,7 +32,20 @@ def wallet(tmp_path):
     wallet = Wallet.create(tmp_path / "w", REGTEST, PHRASE, "pw", birthday_height=1)
     add_headers(wallet, 0, 200)
     yield wallet
+    # What is updated with each transaction must be the same as when it is loaded
+    state = wallet_state(wallet)
+    wallet.reload()
+    assert wallet_state(wallet) == state
     wallet.close()
+
+
+def wallet_state(wallet):
+    return (
+        dict(wallet._paths),
+        dict(wallet._txs),
+        dict(wallet._spent_by),
+        dict(wallet._first_unused),
+    )
 
 
 def add_headers(wallet, first, count):
@@ -269,6 +282,24 @@ def test_double_spend(wallet):
     assert {e.txid for e in wallet.history()} == {funding.txid, other.txid}
     wallet.reload()
     assert wallet.coins() == []
+
+
+def test_dropped_payment_frees_its_addresses_and_coins(wallet):
+    first = fund(wallet, 100_000)
+    second = fund(wallet, 90_000)
+    # Both coins are spent by the payment, then only one by the other transaction
+    _, tx = pay(wallet, 150_000)
+    wallet.add_unconfirmed_tx(tx)
+    _, child = pay(wallet, 30_000)
+    wallet.add_unconfirmed_tx(child)
+    assert wallet._first_unused[1] == 2
+    other = Transaction(
+        (TxInput(OutPoint(first.txid, 0)),), (TxOutput(90_000, OTHER_SCRIPT),)
+    )
+    wallet.add_block_txs([other], 150)
+    assert [c.outpoint.txid for c in wallet.coins()] == [second.txid]
+    assert wallet._first_unused[1] == 0
+    pay(wallet, 80_000)
 
 
 def test_state_survives_reload(wallet):

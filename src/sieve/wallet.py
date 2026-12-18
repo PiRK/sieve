@@ -112,6 +112,10 @@ class Wallet:
         ]
         self._paths: dict[bytes, KeyPath] = {}
         self._txs: dict[bytes, _WalletTx] = {}
+        # These two are derived from the transactions, to not search in all of them
+        # each time that one is added.
+        self._spent_by: dict[OutPoint, bytes] = {}
+        self._first_unused = {RECEIVE: 0, CHANGE: 0}
         self.reload()
 
     @classmethod
@@ -167,6 +171,14 @@ class Wallet:
             tx.txid: _WalletTx(tx, height, added_at)
             for tx, height, added_at in self.store.txs()
         }
+        # The null input of coinbases is not a coin, and they all have the same one.
+        self._spent_by = {
+            i.prevout: txid
+            for txid, entry in self._txs.items()
+            if not entry.tx.is_coinbase
+            for i in entry.tx.inputs
+        }
+        self._find_first_unused()
 
     def seed_phrase(self, password: str) -> str:
         encrypted = self.store.get("encrypted_seed")
@@ -184,23 +196,25 @@ class Wallet:
         return encode_address(self.network.address_prefix, self._next_script(chain))
 
     def _next_script(self, chain: int) -> bytes:
-        index = self._first_unused(chain)
-        path = KeyPath(chain, index)
+        path = KeyPath(chain, self._first_unused[chain])
         return next(script for script, p in self._paths.items() if p == path)
 
-    def _first_unused(self, chain: int) -> int:
-        used = {
-            path.index
-            for entry in self._txs.values()
-            for output in entry.tx.outputs
-            if (path := self._paths.get(output.script)) and path.chain == chain
-        }
-        return max(used, default=-1) + 1
+    def _find_first_unused(self) -> None:
+        self._first_unused = {RECEIVE: 0, CHANGE: 0}
+        for entry in self._txs.values():
+            self._mark_used(entry.tx)
+
+    def _mark_used(self, tx: Transaction) -> None:
+        for output in tx.outputs:
+            if path := self._paths.get(output.script):
+                self._first_unused[path.chain] = max(
+                    self._first_unused[path.chain], path.index + 1
+                )
 
     def _extend_addresses(self) -> None:
         for chain in (RECEIVE, CHANGE):
             count = sum(path.chain == chain for path in self._paths.values())
-            unused = count - self._first_unused(chain)
+            unused = count - self._first_unused[chain]
             if unused >= GAP_LIMIT:
                 continue
             # New addresses have to be searched in all the past blocks, so add many
@@ -209,6 +223,8 @@ class Wallet:
                 script = p2pkh_script(self._chain_keys[chain].child(index).pubkey)
                 self.store.add_script(script, chain, index)
                 self._paths[script] = KeyPath(chain, index)
+            # A transaction that we already have may use one of the new addresses
+            self._find_first_unused()
 
     # Transactions
 
@@ -249,29 +265,38 @@ class Wallet:
         return [entry.tx for entry in pending if self._is_ours(entry.tx)]
 
     def _add_tx(self, tx: Transaction, height: int | None) -> None:
+        # The null input of coinbases is not a coin, and they all have the same one.
+        spent = [] if tx.is_coinbase else [i.prevout for i in tx.inputs]
         # Another version of a pending transaction may have been mined instead
-        # (except for coinbases, which all have the same null input).
-        spent = set() if tx.is_coinbase else {i.prevout for i in tx.inputs}
-        for other in list(self._txs.values()):
-            if other.tx.txid != tx.txid and any(
-                i.prevout in spent for i in other.tx.inputs
-            ):
+        for prevout in spent:
+            other = self._spent_by.get(prevout, tx.txid)
+            if other != tx.txid:
                 if height is None:
                     raise PaymentError("a coin is already spent")
-                self._remove_tx(other.tx)
+                self._remove_tx(self._txs[other].tx)
         known = self._txs.get(tx.txid)
         added_at = known.added_at if known else time.time_ns()
         self.store.put_tx(tx, height, added_at)
         self._txs[tx.txid] = _WalletTx(tx, height, added_at)
+        self._spent_by.update(dict.fromkeys(spent, tx.txid))
+        self._mark_used(tx)
         self._extend_addresses()
 
     def _remove_tx(self, tx: Transaction) -> None:
-        if self._txs.pop(tx.txid, None) is None:
-            return
-        self.store.delete_tx(tx.txid)
-        for other in list(self._txs.values()):
-            if any(i.prevout.txid == tx.txid for i in other.tx.inputs):
-                self._remove_tx(other.tx)
+        """Forget a transaction, and all the ones that depend on it."""
+        to_remove = [tx.txid]
+        while to_remove:
+            txid = to_remove.pop()
+            entry = self._txs.pop(txid, None)
+            if entry is None:
+                continue
+            self.store.delete_tx(txid)
+            for i in entry.tx.inputs:
+                self._spent_by.pop(i.prevout, None)
+            for index in range(len(entry.tx.outputs)):
+                if spender := self._spent_by.get(OutPoint(txid, index)):
+                    to_remove.append(spender)
+        self._find_first_unused()
 
     def _our_output(self, outpoint: OutPoint) -> TxOutput | None:
         """The output if it was sent to us, even if it is spent."""
