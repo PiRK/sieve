@@ -55,6 +55,10 @@ class PeerError(Exception):
     """The peer is unreachable, unsuitable or misbehaving."""
 
 
+class NotAvailable(PeerError):
+    """The peer does not have what we asked for, maybe only for now."""
+
+
 @dataclass(frozen=True)
 class FilterHeaders:
     """The filter hashes of consecutive blocks, and the filter header before them."""
@@ -114,7 +118,7 @@ class Peer:
         """Get a single header. An empty locator means exactly this block."""
         headers = await self._get_headers([], block_hash)
         if len(headers) != 1 or headers[0].hash != block_hash:
-            raise PeerError(f"{self} does not have block {hash_to_hex(block_hash)}")
+            raise NotAvailable(f"{self} does not have block {hash_to_hex(block_hash)}")
         return headers[0]
 
     async def get_headers(self, locator: Sequence[bytes]) -> list[BlockHeader]:
@@ -265,7 +269,7 @@ class Peer:
                     if received == command and (received != "pong" or is_our_pong):
                         break
                     if is_our_pong:
-                        raise PeerError(f"{self} does not have the requested data")
+                        raise NotAvailable(f"{self} does not have the requested data")
                     if received == "ping":
                         await self._send("pong", payload)
                     else:

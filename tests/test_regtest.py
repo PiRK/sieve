@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -18,7 +19,7 @@ import pytest
 from mnemonic import Mnemonic
 
 from sieve.keys import account_key
-from sieve.p2p import Peer, PeerError, probe
+from sieve.p2p import NotAvailable, Peer, PeerError, probe
 from sieve.params import REGTEST
 from sieve.primitives import BlockHeader
 from sieve.script import encode_address, p2pkh_script
@@ -133,6 +134,8 @@ def new_wallet(path, entropy=None, height=1):
 
 
 def run_sync(wallet, *nodes, broadcast=None, peer_class=Peer):
+    """Return the number of peers that are still connected at the end"""
+
     async def run():
         peers = [
             (peer_class if i == 0 else Peer)("127.0.0.1", n.port, REGTEST)
@@ -145,10 +148,11 @@ def run_sync(wallet, *nodes, broadcast=None, peer_class=Peer):
             await synchronizer.sync()
             if broadcast:
                 assert await synchronizer.broadcast(broadcast) == len(nodes)
+            return len(synchronizer.peers)
         finally:
             await synchronizer.close()
 
-    asyncio.run(run())
+    return asyncio.run(run())
 
 
 def wait_for_mempool(node, txid):
@@ -299,6 +303,51 @@ def test_lying_peers(node, wallet, tmp_path):
     with pytest.raises(SyncError, match="no usable peer"):
         run_sync(other, node, peer_class=CheatingPeer)
     other.close()
+
+
+def test_late_peer(node, wallet, tmp_path, monkeypatch):
+    """A peer that receives a block a bit later than the others is not dropped."""
+    other = Node(tmp_path / "data", "-blockfilterindex=1", "-peerblockfilters=1")
+    try:
+        address = f"127.0.0.1:{node.port}"
+        other.rpc("addnode", address, "onetry")
+        deadline = time.monotonic() + 30
+        while other.rpc("getbestblockhash") != node.rpc("getbestblockhash"):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        other.rpc("disconnectnode", address)
+        other.wait_for_filters()
+        assert run_sync(wallet, node, other) == 2
+
+        (block_hash,) = node.generate(1)
+        block = node.rpc("getblock", block_hash, 0)
+        timer = threading.Timer(1, other.rpc, ("submitblock", block))
+        timer.start()
+        assert run_sync(wallet, node, other) == 2
+        timer.join()
+
+        # But it is if it never receives it
+        monkeypatch.setattr("sieve.sync.FILTER_RETRY_DELAYS", (0.1,))
+        node.generate(1)
+        assert run_sync(wallet, node, other) == 1
+    finally:
+        other.stop()
+
+
+def test_filter_index_is_late(node, wallet):
+    """Nodes announce blocks before their filters are available"""
+    failures = 3
+
+    class IndexingPeer(Peer):
+        async def get_filter_headers(self, start_height, block_hashes):
+            nonlocal failures
+            if failures:
+                failures -= 1
+                raise NotAvailable("not indexed yet")
+            return await super().get_filter_headers(start_height, block_hashes)
+
+    assert run_sync(wallet, node, peer_class=IndexingPeer) == 1
+    assert failures == 0
 
 
 def test_missing_data_fails_quickly(node):

@@ -15,11 +15,19 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from functools import partial
 from typing import TypeVar
 
 from .gcs import filter_header, match_any
-from .p2p import MAX_FILTERS, MAX_HEADERS, Peer, PeerError
+from .p2p import (
+    MAX_FILTERS,
+    MAX_HEADERS,
+    FilterHeaders,
+    NotAvailable,
+    Peer,
+    PeerError,
+)
 from .pow import bits_to_target, expected_bits, work
 from .primitives import BlockHeader, Transaction
 from .serialize import DeserializationError, hash256, hash_to_hex
@@ -35,6 +43,10 @@ MEDIAN_TIME_SPAN = 11
 # The time in block headers is not accurate, so start searching a bit earlier than
 # the wallet's creation.
 BIRTHDAY_MARGIN = 2 * 24 * 3600
+
+# How long to wait before asking again for the filters of a block, in seconds. A new
+# block takes some time to reach all the peers, and then to have its filter computed.
+FILTER_RETRY_DELAYS = (0.2, 0.5, 1, 2, 4)
 
 # Called with a description, the number of blocks done and the total
 Progress = Callable[[str, int, int], None]
@@ -284,7 +296,7 @@ class Synchronizer:
     ) -> tuple[bytes, list[bytes]]:
         peers = list(self.peers)
         results = await asyncio.gather(
-            *(peer.get_filter_headers(height, hashes) for peer in peers),
+            *(self._get_filter_headers(peer, height, hashes) for peer in peers),
             return_exceptions=True,
         )
         answers = []
@@ -303,6 +315,21 @@ class Synchronizer:
                 f"{height + len(hashes) - 1}: {', '.join(map(str, self.peers))}"
             )
         return answers[0].prev_header, answers[0].hashes
+
+    async def _get_filter_headers(
+        self, peer: Peer, height: int, hashes: Sequence[bytes]
+    ) -> FilterHeaders:
+        async def request() -> FilterHeaders:
+            # Nodes disconnect us if we ask for the filter of a block that they don't
+            # know, so check this first.
+            await peer.get_header(hashes[-1])
+            return await peer.get_filter_headers(height, hashes)
+
+        for delay in FILTER_RETRY_DELAYS:
+            with suppress(NotAvailable):
+                return await request()
+            await asyncio.sleep(delay)
+        return await request()
 
     async def _get_filters(
         self, height: int, hashes: Sequence[bytes], filter_hashes: Sequence[bytes]
