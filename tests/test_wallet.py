@@ -215,6 +215,28 @@ def test_coinbase_maturity(wallet):
     assert wallet.history() == []
 
 
+def test_several_coinbases(wallet):
+    """They all have the same null input, but this is not a double spend."""
+    coinbases = [
+        Transaction(
+            (TxInput(OutPoint(NULL_HASH, 0xFFFFFFFF), bytes([1, height])),),
+            (TxOutput(5000, my_script(wallet)),),
+        )
+        for height in (50, 51, 52)
+    ]
+    for height, tx in enumerate(coinbases, 50):
+        wallet.add_block_txs([tx], height)
+    assert [e.txid for e in wallet.history()] == [tx.txid for tx in coinbases]
+    assert wallet.balance().confirmed == 15_000
+    # Spending one must not affect the others
+    spend = Transaction(
+        (TxInput(OutPoint(coinbases[0].txid, 0)),), (TxOutput(4000, OTHER_SCRIPT),)
+    )
+    wallet.add_block_txs([spend], 190)
+    assert len(wallet.history()) == 4
+    assert wallet.balance().confirmed == 10_000
+
+
 def test_block_order_is_not_chronological(wallet):
     """A child can come before its parent in a block."""
     parent = Transaction(

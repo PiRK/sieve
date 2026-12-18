@@ -250,9 +250,11 @@ class Wallet:
 
     def _add_tx(self, tx: Transaction, height: int | None) -> None:
         # Another version of a pending transaction may have been mined instead
+        # (except for coinbases, which all have the same null input).
+        spent = set() if tx.is_coinbase else {i.prevout for i in tx.inputs}
         for other in list(self._txs.values()):
-            if other.tx.txid != tx.txid and (
-                {i.prevout for i in other.tx.inputs} & {i.prevout for i in tx.inputs}
+            if other.tx.txid != tx.txid and any(
+                i.prevout in spent for i in other.tx.inputs
             ):
                 if height is None:
                     raise PaymentError("a coin is already spent")
