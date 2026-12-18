@@ -24,7 +24,6 @@ from .keys import (
     Seed,
     WrongPassword,
 )
-from .migration import migrate_wallet
 from .p2p import Peer, PeerError, probe, resolve_seeds
 from .params import NETWORKS, Network
 from .serialize import hash_to_hex
@@ -628,8 +627,6 @@ def main() -> None:
         format="%(levelname)s: %(message)s",
     )
     try:
-        if args.command not in ("create", "restore", "peers") and args.wallet.exists():
-            asyncio.run(migrate_wallet(args.wallet, args.data_dir, LOCK_TIMEOUT))
         args.function(args)
     except (
         InvalidSeedPhrase,
