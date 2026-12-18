@@ -54,6 +54,9 @@ MEDIAN_TIME_SPAN = 11
 # the wallet's creation.
 BIRTHDAY_MARGIN = 2 * 24 * 3600
 
+# How often a search can be interrupted, in blocks
+YIELD_INTERVAL = 50
+
 # How long to wait before asking again for the filters of a block, in seconds. A new
 # block takes some time to reach all the peers, and then to have its filter computed.
 FILTER_RETRY_DELAYS = (0.2, 0.5, 1, 2, 4)
@@ -118,6 +121,15 @@ class Synchronizer:
             # Some filters may have been replaced
             self._follow_chain()
             await self._scan()
+
+    async def update(self) -> None:
+        """Sync, and send our pending payments again.
+
+        The nodes may have forgotten them, or never received them.
+        """
+        await self.sync()
+        for tx in self._wallet.unconfirmed_txs():
+            await self.broadcast(tx)
 
     async def set_birthday(self, time_: int | None, height: int | None) -> None:
         """Make the next sync search older blocks."""
@@ -750,6 +762,9 @@ class Synchronizer:
         if len(rows) != last - first + 1:
             raise SyncError(f"some filters are missing from {self._chain.path}")
         for height, block_hash, filter_ in rows:
+            # This takes a while, so allow to cancel it
+            if height % YIELD_INTERVAL == 0:
+                await asyncio.sleep(0)
             try:
                 if not match_any(filter_, block_hash, scripts):
                     continue

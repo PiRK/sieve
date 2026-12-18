@@ -76,6 +76,14 @@ class Store(Database):
         else:
             self._db.execute("REPLACE INTO meta VALUES (?, ?)", (key, value))
 
+    def get_all(self, prefix: str) -> dict[str, bytes]:
+        """The values of the keys that start with this, without it."""
+        rows = self._db.execute(
+            "SELECT key, value FROM meta WHERE substr(key, 1, ?) = ?",
+            (len(prefix), prefix),
+        )
+        return {key[len(prefix) :]: bytes(value) for key, value in rows}
+
     def get_int(self, key: str) -> int | None:
         value = self.get(key)
         return None if value is None else int(value)

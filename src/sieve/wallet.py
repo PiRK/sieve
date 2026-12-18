@@ -7,7 +7,8 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 
 from . import secp256k1
@@ -34,7 +35,7 @@ from .script import (
     p2pkh_script,
     push,
 )
-from .serialize import ser_compact_size
+from .serialize import hash_to_hex, ser_compact_size
 from .store import Store
 
 RECEIVE = 0
@@ -56,6 +57,10 @@ MAX_FEE_RATE = 100.0
 # push(64 bytes signature + sighash byte) + push(33 bytes public key)
 _INPUT_SCRIPT_SIZE = 1 + 65 + 1 + 33
 _INPUT_SIZE = 36 + 1 + _INPUT_SCRIPT_SIZE + 4
+
+
+# Prefix of the labels in the metadata
+_LABEL = "label/"
 
 
 class PaymentError(ValueError):
@@ -97,6 +102,45 @@ class HistoryEntry:
     height: int | None
     # Positive if the wallet received money. This includes the fee.
     delta_sats: int
+    # When this wallet found it, as a UNIX time
+    added_at: float = field(compare=False)
+
+
+@dataclass(frozen=True)
+class AddressInfo:
+    address: str
+    key_path: KeyPath
+    tx_count: int
+    # The coins that it has now
+    sats: int
+
+
+@dataclass(frozen=True)
+class TxPart:
+    """An input or an output of a transaction. What others spend is unknown."""
+
+    output: TxOutput | None
+    address: str | None
+    is_mine: bool
+
+
+@dataclass(frozen=True)
+class TxDetails:
+    tx: Transaction
+    entry: HistoryEntry
+    inputs: tuple[TxPart, ...]
+    outputs: tuple[TxPart, ...]
+    # None if it is unknown, because it has inputs that are not ours
+    fee: int | None
+
+
+class CoinStatus(Enum):
+    CONFIRMED = "confirmed"
+    UNCONFIRMED = "unconfirmed"
+    # Mined less than 100 blocks ago
+    IMMATURE = "immature"
+    # Never spent, because it could burn tokens
+    TOKEN_LOCKED = "token_locked"
 
 
 @dataclass(frozen=True)
@@ -121,6 +165,7 @@ class Wallet:
         # each time that one is added.
         self._spent_by: dict[OutPoint, bytes] = {}
         self._first_unused = {RECEIVE: 0, CHANGE: 0}
+        self._labels: dict[str, str] = {}
         self.reload()
 
     @classmethod
@@ -176,6 +221,9 @@ class Wallet:
             for i in entry.tx.inputs
         }
         self._find_first_unused()
+        self._labels = {
+            key: value.decode() for key, value in self.store.get_all(_LABEL).items()
+        }
 
     @asynccontextmanager
     async def exclusive(self, timeout: float | None = None) -> AsyncIterator[None]:
@@ -233,6 +281,74 @@ class Wallet:
 
     def _address(self, chain: int) -> str:
         return encode_address(self.network.address_prefix, self._next_script(chain))
+
+    def address_of(self, script: bytes) -> str | None:
+        """The address of any script, or None if it has no address."""
+        try:
+            return encode_address(self.network.address_prefix, script)
+        except ValueError:
+            return None
+
+    def addresses(self) -> list[AddressInfo]:
+        """All our addresses, in the order in which they are used."""
+        txs: dict[bytes, set[bytes]] = {script: set() for script in self._paths}
+        for txid, entry in self._txs.items():
+            for script in self._our_scripts(entry.tx):
+                txs[script].add(txid)
+        sats = dict.fromkeys(self._paths, 0)
+        for coin in self.coins():
+            sats[coin.output.script] += coin.output.sats
+        return [
+            AddressInfo(
+                encode_address(self.network.address_prefix, script),
+                path,
+                len(txs[script]),
+                sats[script],
+            )
+            for script, path in sorted(
+                self._paths.items(), key=lambda item: (item[1].chain, item[1].index)
+            )
+        ]
+
+    def _our_scripts(self, tx: Transaction) -> set[bytes]:
+        """Our scripts in the inputs and outputs of a transaction."""
+        scripts = {o.script for o in tx.outputs if o.script in self._paths}
+        return scripts | {
+            output.script for i in tx.inputs if (output := self._our_output(i.prevout))
+        }
+
+    # Labels
+
+    def address_label(self, address: str) -> str:
+        return self._labels.get(f"address/{address}", "")
+
+    def set_address_label(self, address: str, label: str) -> None:
+        self._set_label(f"address/{address}", label)
+
+    def tx_label(self, txid: bytes) -> str:
+        """The label of a transaction, or else of our addresses that it pays."""
+        if label := self._labels.get(f"tx/{hash_to_hex(txid)}"):
+            return label
+        if not self._labels or txid not in self._txs:
+            return ""
+        labels = [
+            self.address_label(encode_address(self.network.address_prefix, o.script))
+            for o in self._txs[txid].tx.outputs
+            if o.script in self._paths
+        ]
+        return ", ".join(dict.fromkeys(filter(None, labels)))
+
+    def set_tx_label(self, txid: bytes, label: str) -> None:
+        self._set_label(f"tx/{hash_to_hex(txid)}", label)
+
+    def _set_label(self, key: str, label: str) -> None:
+        """Save a label. Use this outside of any transaction."""
+        with self.store.transaction():
+            self.store.set(_LABEL + key, label.encode() if label else None)
+        if label:
+            self._labels[key] = label
+        else:
+            self._labels.pop(key, None)
 
     def _next_script(self, chain: int) -> bytes:
         path = KeyPath(chain, self._first_unused[chain])
@@ -341,13 +457,17 @@ class Wallet:
                     to_remove.append(spender)
         self._find_first_unused()
 
-    def _our_output(self, outpoint: OutPoint) -> TxOutput | None:
-        """The output if it was sent to us, even if it is spent."""
+    def _known_output(self, outpoint: OutPoint) -> TxOutput | None:
+        """The output if it is in one of our transactions."""
         entry = self._txs.get(outpoint.txid)
         if entry is None or outpoint.index >= len(entry.tx.outputs):
             return None
-        output = entry.tx.outputs[outpoint.index]
-        return output if output.script in self._paths else None
+        return entry.tx.outputs[outpoint.index]
+
+    def _our_output(self, outpoint: OutPoint) -> TxOutput | None:
+        """The output if it was sent to us, even if it is spent."""
+        output = self._known_output(outpoint)
+        return output if output and output.script in self._paths else None
 
     def _is_relevant(self, tx: Transaction) -> bool:
         return any(o.script in self._paths for o in tx.outputs) or any(
@@ -400,20 +520,43 @@ class Wallet:
         )
 
     def balance(self) -> Balance:
-        totals = dict.fromkeys(
-            ("confirmed", "unconfirmed", "immature", "token_locked"), 0
-        )
+        totals = {status.value: 0 for status in CoinStatus}
         for coin in self.coins():
-            if coin.may_carry_tokens:
-                kind = "token_locked"
-            elif self._is_immature(coin):
-                kind = "immature"
-            elif coin.height is None:
-                kind = "unconfirmed"
-            else:
-                kind = "confirmed"
-            totals[kind] += coin.output.sats
+            totals[self.coin_status(coin).value] += coin.output.sats
         return Balance(**totals)
+
+    def coin_status(self, coin: Coin) -> CoinStatus:
+        if coin.may_carry_tokens:
+            return CoinStatus.TOKEN_LOCKED
+        if self._is_immature(coin):
+            return CoinStatus.IMMATURE
+        return CoinStatus.UNCONFIRMED if coin.height is None else CoinStatus.CONFIRMED
+
+    @property
+    def tx_count(self) -> int:
+        return len(self._txs)
+
+    def tx_details(self, txid: bytes) -> TxDetails | None:
+        if txid not in self._txs:
+            return None
+        tx = self._txs[txid].tx
+        spent = [self._known_output(i.prevout) for i in tx.inputs]
+        fee = None
+        if None not in spent:
+            fee = sum(o.sats for o in spent if o) - sum(o.sats for o in tx.outputs)
+        return TxDetails(
+            tx,
+            self._history_entry(txid),
+            tuple(map(self._tx_part, spent)),
+            tuple(map(self._tx_part, tx.outputs)),
+            fee,
+        )
+
+    def _tx_part(self, output: TxOutput | None) -> TxPart:
+        if output is None:
+            return TxPart(None, None, False)
+        address = self.address_of(output.script)
+        return TxPart(output, address, output.script in self._paths)
 
     def history(self) -> list[HistoryEntry]:
         """Our transactions, the oldest first."""
@@ -425,16 +568,19 @@ class Wallet:
                 item[1].added_at,
             ),
         )
-        history = []
-        for txid, entry in entries:
-            received = sum(o.sats for o in entry.tx.outputs if o.script in self._paths)
-            spent = sum(
-                output.sats
-                for i in entry.tx.inputs
-                if (output := self._our_output(i.prevout))
-            )
-            history.append(HistoryEntry(txid, entry.height, received - spent))
-        return history
+        return [self._history_entry(txid) for txid, _ in entries]
+
+    def _history_entry(self, txid: bytes) -> HistoryEntry:
+        entry = self._txs[txid]
+        received = sum(o.sats for o in entry.tx.outputs if o.script in self._paths)
+        spent = sum(
+            output.sats
+            for i in entry.tx.inputs
+            if (output := self._our_output(i.prevout))
+        )
+        return HistoryEntry(
+            txid, entry.height, received - spent, entry.added_at / 1_000_000_000
+        )
 
     # Payments
 

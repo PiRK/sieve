@@ -11,8 +11,6 @@ import sys
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, closing, contextmanager, suppress
-from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .chain import ChainStore
@@ -31,6 +29,15 @@ from .paths import default_data_dir
 from .peers import PeerBook, PeerSource
 from .serialize import hash_to_hex
 from .sync import NoPeers, SyncError, Synchronizer
+from .text import (
+    InputError,
+    format_birthday,
+    format_filters_size,
+    format_xec,
+    parse_birthday,
+    parse_peer,
+    parse_xec,
+)
 from .wallet import (
     DEFAULT_FEE_RATE,
     GAP_LIMIT,
@@ -40,7 +47,6 @@ from .wallet import (
     first_scripts,
 )
 
-SATS_PER_XEC = 100
 # In seconds
 LOCK_TIMEOUT = 10
 MAX_RECONNECT_DELAY = 60
@@ -48,32 +54,6 @@ MAX_RECONNECT_DELAY = 60
 
 class UsageError(Exception):
     pass
-
-
-def format_xec(sats: int) -> str:
-    return f"{Decimal(sats) / SATS_PER_XEC:,.2f} XEC"
-
-
-def parse_xec(text: str) -> int:
-    try:
-        sats = Decimal(text.replace(",", "")) * SATS_PER_XEC
-    except InvalidOperation as e:
-        raise UsageError(f"{text} is not a valid amount") from e
-    if not sats.is_finite() or sats <= 0 or sats != int(sats):
-        raise UsageError("the amount must be positive, with at most 2 decimals")
-    return int(sats)
-
-
-def parse_peer(text: str, network: Network) -> tuple[str, int]:
-    """Accept host, host:port, an IPv6 address or [IPv6 address]:port"""
-    host, separator, port = text.rpartition(":")
-    if text.startswith("[") and text.endswith("]"):
-        return text[1:-1], network.port
-    if not separator or (":" in host and not host.startswith("[")):
-        return text, network.port
-    if not port.isdecimal() or not 0 < int(port) < 65536:
-        raise UsageError(f"invalid peer address: {text}")
-    return host.strip("[]"), int(port)
 
 
 def ask_password(confirm: bool = False) -> str:
@@ -158,12 +138,9 @@ async def open_synchronizer(
             await synchronizer.close()
 
 
-async def update(synchronizer: Synchronizer, wallet: Wallet) -> None:
+async def update(synchronizer: Synchronizer) -> None:
     with progress_line():
-        await synchronizer.sync()
-    # Our payments may have been forgotten by the nodes, or never received.
-    for tx in wallet.unconfirmed_txs():
-        await synchronizer.broadcast(tx)
+        await synchronizer.update()
 
 
 @asynccontextmanager
@@ -176,7 +153,7 @@ async def synced_wallet(
             open_synchronizer(args, wallet, LOCK_TIMEOUT) as (synchronizer, _),
             wallet.exclusive(LOCK_TIMEOUT),
         ):
-            await update(synchronizer, wallet)
+            await update(synchronizer)
             yield wallet, synchronizer
 
 
@@ -203,15 +180,6 @@ def print_backup(wallet: Wallet, seed: Seed) -> None:
         "\nThe path and the birthday are not secret. The birthday makes restoring the "
         "wallet much\nfaster."
     )
-
-
-def format_birthday(wallet: Wallet) -> str | None:
-    """Return the birthday in the format of the restore command."""
-    if (height := wallet.store.get_int("birthday_height")) is not None:
-        return str(height)
-    if (time_ := wallet.store.get_int("birthday_time")) is not None:
-        return datetime.fromtimestamp(time_, UTC).strftime("%Y-%m-%d")
-    return None
 
 
 def cmd_create(args: argparse.Namespace) -> None:
@@ -270,12 +238,13 @@ def get_birthday(text: str | None, network: Network) -> tuple[int | None, int | 
         return parse_birthday(text, network)
     default = network.default_birthday
     print("When was this wallet first used? Older coins will not be found.")
-    if network.first_height < default:
+    first = network.first_height
+    if first < default:
         print(
             "Going back before November 2020 downloads more data:\n"
-            f"    since August 2017     {format_size(network, 478559)}\n"
-            f"    since January 2015    {format_size(network, 337000)}\n"
-            f"    since September 2013  {format_size(network, network.first_height)}"
+            f"    since August 2017     {format_filters_size(network, 478559)}\n"
+            f"    since January 2015    {format_filters_size(network, 337000)}\n"
+            f"    since September 2013  {format_filters_size(network, first)}"
         )
     while True:
         answer = input(f"YYYY-MM-DD or block height [{default}]: ").strip()
@@ -283,29 +252,8 @@ def get_birthday(text: str | None, network: Network) -> tuple[int | None, int | 
             return None, default
         try:
             return parse_birthday(answer, network)
-        except UsageError as e:
+        except InputError as e:
             print(f"Sorry, {e}")
-
-
-def format_size(network: Network, height: int) -> str:
-    size = network.estimate_filters(height, network.checkpoints[-1].height)
-    return f"{size / 1e6:,.0f} MB"
-
-
-def parse_birthday(text: str, network: Network) -> tuple[int | None, int | None]:
-    if text.isdecimal():
-        if int(text) < network.first_height:
-            raise UsageError(
-                f"blocks before height {network.first_height} are not supported"
-            )
-        return None, int(text)
-    try:
-        date = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
-    except ValueError as e:
-        raise UsageError("the birthday must be a height or YYYY-MM-DD") from e
-    if date > datetime.now(UTC):
-        raise UsageError("the birthday can't be in the future")
-    return int(date.timestamp()), None
 
 
 def cmd_rescan(args: argparse.Namespace) -> None:
@@ -318,7 +266,7 @@ def cmd_rescan(args: argparse.Namespace) -> None:
             ):
                 with progress_line():
                     await synchronizer.set_birthday(*birthday)
-                await update(synchronizer, wallet)
+                await update(synchronizer)
                 print(f"Birthday:     {format_birthday(wallet)}")
                 print_balance(wallet)
 
@@ -344,7 +292,7 @@ def cmd_find_path(args: argparse.Namespace) -> None:
                 open_synchronizer(args, wallet, LOCK_TIMEOUT) as (synchronizer, _),
                 wallet.exclusive(LOCK_TIMEOUT),
             ):
-                await update(synchronizer, wallet)
+                await update(synchronizer)
                 with progress_line():
                     counts = await synchronizer.count_payments(
                         [script for group in scripts.values() for script in group]
@@ -360,7 +308,7 @@ def cmd_find_path(args: argparse.Namespace) -> None:
                     return
                 wallet.switch_account(seed, path)
                 print(f"The wallet now uses {path}")
-                await update(synchronizer, wallet)
+                await update(synchronizer)
                 print_balance(wallet)
 
     asyncio.run(run())
@@ -444,7 +392,7 @@ async def watch(wallet: Wallet, synchronizer: Synchronizer, source: PeerSource) 
             synchronizer.peers += await source.connect(synchronizer.peers)
 
     async with wallet.exclusive():
-        await update(synchronizer, wallet)
+        await update(synchronizer)
         print(f"Block height: {wallet.tip_height}")
         print_balance(wallet)
         print("Waiting for new blocks, press Ctrl+C to stop", flush=True)
@@ -464,7 +412,7 @@ async def watch(wallet: Wallet, synchronizer: Synchronizer, source: PeerSource) 
                 continue
         try:
             async with wallet.exclusive():
-                await update(synchronizer, wallet)
+                await update(synchronizer)
                 if wallet.tip_height != height:
                     height = wallet.tip_height
                     print(f"Block height: {height}", flush=True)
@@ -484,6 +432,9 @@ async def watch(wallet: Wallet, synchronizer: Synchronizer, source: PeerSource) 
 def cmd_send(args: argparse.Namespace) -> None:
     async def run() -> None:
         sats = None if args.amount == "max" else parse_xec(args.amount)
+        # It must not say something else than the arguments
+        if "?" in args.address:
+            raise UsageError("expected an address, not a payment request")
         # Sync first, to not spend coins that were already spent with the same seed
         async with synced_wallet(args) as (wallet, synchronizer):
             payment = wallet.build_payment(args.address, sats, args.fee_rate)

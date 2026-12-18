@@ -26,6 +26,11 @@ from sieve.primitives import (
 )
 from sieve.script import decode_address, encode_address, p2pkh_script
 from sieve.store import StoreError
+from sieve.text import (
+    PaymentRequest,
+    format_payment_request,
+    parse_payment_request,
+)
 from sieve.wallet import DUST_SATS, GAP_LIMIT, PaymentError, Wallet
 
 PHRASE = "abandon " * 11 + "about"
@@ -474,3 +479,75 @@ def test_estimate_filters():
     assert sum(estimate(*part) for part in parts) == estimate(250_001, 1_000_000)
     assert estimate(5, 4) == 0
     assert REGTEST.estimate_filters(1, 100) == 0
+
+
+def test_labels(wallet):
+    address = wallet.address()
+    wallet.set_address_label(address, "Rent é")
+    tx = fund(wallet, 1000)
+    other = fund(wallet, 2000, script=my_script(wallet, index=3))
+    assert wallet.tx_label(tx.txid) == "Rent é"
+    assert wallet.tx_label(other.txid) == ""
+    wallet.set_tx_label(tx.txid, "January")
+    for _ in range(2):
+        assert wallet.tx_label(tx.txid) == "January"
+        assert wallet.address_label(address) == "Rent é"
+        wallet.reload()
+    wallet.set_tx_label(tx.txid, "")
+    wallet.set_address_label(address, "")
+    assert wallet.tx_label(tx.txid) == wallet.address_label(address) == ""
+    wallet.reload()
+    assert not wallet._labels
+
+
+def test_address_list_and_details(wallet):
+    first = fund(wallet, 5000, height=10)
+    fund(wallet, 700, height=20)
+    tx = wallet.sign(wallet.build_payment(OTHER_ADDRESS, 5200), "pw")
+    wallet.add_unconfirmed_tx(tx)
+    infos = wallet.addresses()
+    assert len(infos) == 80
+    receive, change = infos[0], infos[40]
+    assert (receive.tx_count, receive.sats) == (3, 0)
+    assert infos[1].tx_count == 0
+    details = wallet.tx_details(tx.txid)
+    assert details.fee == 5700 - sum(o.sats for o in tx.outputs) > 0
+    assert (change.key_path.chain, change.tx_count) == (1, int(len(tx.outputs) == 2))
+    assert sum(i.sats for i in infos) == sum(c.output.sats for c in wallet.coins())
+    assert all(p.is_mine and p.address == receive.address for p in details.inputs)
+    paid = next(p for p in details.outputs if not p.is_mine)
+    assert (paid.address, paid.output.sats) == (OTHER_ADDRESS, 5200)
+    assert details.entry == wallet.history()[-1]
+
+    received = wallet.tx_details(first.txid)
+    assert received.fee is None
+    assert received.inputs[0].output is None
+    assert received.entry.delta_sats == 5000
+    assert wallet.tx_details(b"unknown") is None
+
+
+def test_payment_requests():
+    def parse(text):
+        return parse_payment_request(text, REGTEST)
+
+    assert parse(f" {OTHER_ADDRESS}\n") == PaymentRequest(OTHER_ADDRESS)
+    request = PaymentRequest(OTHER_ADDRESS, 123456, "Tea & cake 100%")
+    uri = format_payment_request(request)
+    assert uri == f"{OTHER_ADDRESS}?amount=1234.56&label=Tea%20%26%20cake%20100%25"
+    assert parse(uri) == request
+    assert parse(f"{OTHER_ADDRESS}?amount=100").sats == 10000
+    for query, error in {
+        "amount=1&op_return_raw=04": "not supported .op_return_raw",
+        "amount=1&addr=x&amount=2": "not supported",
+        "amount=1&amount=2": "several recipients",
+        "amount=0": "must be positive",
+        "amount=1.001": "2 decimals",
+        "amount=1e99999999": "amount",
+        "amount=1e99999": "not that many",
+        "amount=nan": "must be positive",
+        "amount": "not valid",
+    }.items():
+        with pytest.raises(ValueError, match=error):
+            parse(f"{OTHER_ADDRESS}?{query}")
+    with pytest.raises(ValueError, match="ecregtest"):
+        parse("ecash:qzedhq7ktcsvqmgc2q58t97n3c28k762ky5ryvphuu")
