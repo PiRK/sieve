@@ -49,6 +49,8 @@ MAX_BLOCK_MESSAGE_SIZE = 32_000_000 + 256 * 1024
 
 CONNECT_TIMEOUT = 10
 REQUEST_TIMEOUT = 60
+# Nodes send a ping every 2 minutes
+IDLE_TIMEOUT = 300
 
 
 class PeerError(Exception):
@@ -85,6 +87,9 @@ class Peer:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._ping_nonce = b""
+        # The start of a message whose end is not received yet
+        self._partial: bytes | None = None
+        self._has_new_block = False
 
     def __str__(self) -> str:
         host = f"[{self.host}]" if ":" in self.host else self.host
@@ -194,6 +199,19 @@ class Peer:
         async with self._answer("pong"):
             pass
 
+    async def wait_for_block(self) -> None:
+        """Wait until the peer announces a block, unless it did since the last call.
+
+        It is safe to cancel this, and then to use the peer.
+        """
+        while not self._has_new_block:
+            try:
+                async with asyncio.timeout(IDLE_TIMEOUT):
+                    await self._handle_unrequested(*await self._receive())
+            except TimeoutError as e:
+                raise PeerError(f"{self} stopped responding") from e
+        self._has_new_block = False
+
     # Implementation
 
     async def _handshake(self) -> None:
@@ -270,21 +288,34 @@ class Peer:
                         break
                     if is_our_pong:
                         raise NotAvailable(f"{self} does not have the requested data")
-                    if received == "ping":
-                        await self._send("pong", payload)
-                    else:
-                        log.debug("%s: ignored %s message", self, received)
+                    await self._handle_unrequested(received, payload)
             yield Reader(payload)
         except TimeoutError as e:
             raise PeerError(f"{self} did not answer with {command} in time") from e
         except DeserializationError as e:
             raise PeerError(f"{self} sent an invalid {command} message: {e}") from e
 
+    async def _handle_unrequested(self, command: str, payload: bytes) -> None:
+        if command == "ping":
+            await self._send("pong", payload)
+        elif command == "inv":
+            r = Reader(payload)
+            try:
+                types = r.vector(lambda: (r.uint(4), r.read(32))[0])
+            except DeserializationError as e:
+                raise PeerError(f"{self} sent an invalid inv message: {e}") from e
+            # We don't need the hash, as the headers are requested in any case.
+            self._has_new_block |= MSG_BLOCK in types
+        else:
+            log.debug("%s: ignored %s message", self, command)
+
     async def _receive(self) -> tuple[str, bytes]:
         if self._reader is None:
             raise PeerError(f"{self} is not connected")
         try:
-            r = Reader(await self._reader.readexactly(24))
+            if self._partial is None:
+                self._partial = await self._reader.readexactly(24)
+            r = Reader(self._partial)
             if r.read(4) != self._network.magic:
                 raise PeerError(f"{self} is not on {self._network.name}")
             command = r.read(12).rstrip(b"\x00").decode("ascii", "replace")
@@ -293,6 +324,7 @@ class Peer:
             if size > limit:
                 raise PeerError(f"{self} sent an oversized {command} message")
             payload = await self._reader.readexactly(size)
+            self._partial = None
         except (OSError, asyncio.IncompleteReadError) as e:
             raise PeerError(f"{self} closed the connection") from e
         if hash256(payload)[:4] != checksum:

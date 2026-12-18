@@ -6,7 +6,9 @@ Run with BITCOIND=/path/to/bitcoind. bitcoin-cli must be in the same directory.
 import asyncio
 import json
 import os
+import queue
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -21,9 +23,10 @@ from mnemonic import Mnemonic
 from sieve.keys import account_key
 from sieve.p2p import NotAvailable, Peer, PeerError, probe
 from sieve.params import REGTEST
-from sieve.primitives import BlockHeader
+from sieve.primitives import BlockHeader, Transaction, TxOutput
 from sieve.script import encode_address, p2pkh_script
-from sieve.serialize import hash_from_hex, hash_to_hex
+from sieve.serialize import hash256, hash_from_hex, hash_to_hex, ser_vector
+from sieve.store import StoreError
 from sieve.sync import FilterConflict, SyncError, Synchronizer
 from sieve.wallet import Wallet
 
@@ -47,19 +50,23 @@ class Node:
     def __init__(self, datadir, *extra_args):
         self.port, self.rpc_port = free_port(), free_port()
         self.datadir = datadir
+        self.extra_args = extra_args
         datadir.mkdir()
+        self.start()
+
+    def start(self):
         self.process = subprocess.Popen(
             [
                 BITCOIND,
                 "-regtest",
-                f"-datadir={datadir}",
+                f"-datadir={self.datadir}",
                 f"-bind=127.0.0.1:{self.port}",
                 f"-rpcport={self.rpc_port}",
                 "-listenonion=0",
                 "-avalanche=0",
                 "-fallbackfee=10",
                 "-printtoconsole=0",
-                *extra_args,
+                *self.extra_args,
             ]
         )
 
@@ -424,6 +431,160 @@ def test_cli(node, tmp_path):
     assert sieve("history", wallet="restored") == sieve("history")
     assert "1 with block filters" in sieve("peers", "--network=regtest", peer)
     sieve("sync", "--peer=127.0.0.1:1", error="none of the 1 nodes")
+
+
+class Watcher:
+    """Runs the watch command, and reads its output"""
+
+    def __init__(self, env, *args):
+        self.process = subprocess.Popen(
+            [sys.executable, "-m", "sieve", *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        self.lines = queue.Queue()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.process.stdout:
+            self.lines.put(line.strip())
+        self.lines.put(None)
+
+    def wait_for(self, *texts):
+        """Wait for a line with all these texts"""
+        deadline = time.monotonic() + 30
+        seen = []
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
+                pytest.fail(f"{texts} not found in {seen}")
+            assert line is not None, (seen, self.process.stderr.read())
+            if all(text in line for text in texts):
+                return line
+            seen.append(line)
+
+    def interrupt(self):
+        self.process.send_signal(signal.SIGINT)
+        assert self.process.wait(10) == 0, self.process.stderr.read()
+
+
+def test_watch(tmp_path):
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).parents[1] / "src"),
+        "SIEVE_PASSWORD": "pw",
+    }
+    node = Node(tmp_path / "data", "-blockfilterindex=1", "-peerblockfilters=1")
+    path = tmp_path / "w"
+    wallet = new_wallet(path)
+    address = wallet.address()
+    wallet.close()
+    peer = f"--peer=127.0.0.1:{node.port}"
+    watcher = None
+    try:
+        node.rpc("createwallet", "w")
+        node.generate(110)
+        watcher = Watcher(env, "-w", path, "watch", peer)
+        watcher.wait_for("Waiting for new blocks")
+
+        # This does not wait for the filters, like on a real node
+        txid = node.rpc("sendtoaddress", address, 1000)
+        node.rpc("generatetoaddress", 1, node.rpc("getnewaddress"))
+        watcher.wait_for("Block height: 111")
+        watcher.wait_for("111", "1,000.00 XEC", txid)
+
+        # Other commands can use the same wallet
+        destination = node.rpc("getnewaddress")
+        output = subprocess.run(
+            [
+                *(sys.executable, "-m", "sieve", "-w", path),
+                *("send", destination, "600", peer, "--yes"),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        sent = output.split()[-1]
+        wait_for_mempool(node, hash_from_hex(sent))
+        node.generate(1)
+        watcher.wait_for("112", "-60", sent)
+
+        # The blocks mined while it is disconnected are found
+        node.stop()
+        watcher.wait_for("connections are lost")
+        node.start()
+        node.rpc("loadwallet", "w")
+        txid = node.rpc("sendtoaddress", address, 50)
+        node.generate(1)
+        watcher.wait_for("113", "50.00 XEC", txid)
+        # And it is notified again of the next ones
+        node.generate(1)
+        watcher.wait_for("Block height: 114")
+        watcher.interrupt()
+    finally:
+        if watcher and watcher.process.poll() is None:
+            watcher.process.kill()
+        node.stop()
+
+
+def test_lock(node, wallet, tmp_path):
+    """Two commands can't change the wallet at the same time"""
+
+    async def run():
+        other = Wallet.open(tmp_path / "w")
+        async with wallet.exclusive():
+            with pytest.raises(StoreError, match="another sieve command"):
+                async with other.exclusive(timeout=0.2):
+                    pass
+            with wallet.store.transaction():
+                tx = Transaction((), (TxOutput(1000, p2pkh_script(b"\x02" * 33)),))
+                wallet.add_unconfirmed_tx(tx)
+        assert other.history() == []
+        async with other.exclusive(timeout=0):
+            assert [e.txid for e in other.history()] == [tx.txid]
+        other.close()
+
+    asyncio.run(run())
+
+
+def test_interrupted_message(node):
+    """Cancelling the wait in the middle of a message does not lose its start"""
+
+    genesis = REGTEST.checkpoints[0].block_hash
+
+    async def run():
+        peer = Peer("127.0.0.1", node.port, REGTEST)
+        await peer.connect()
+        # The end of the handshake is received here, before the messages below
+        await peer.get_headers([genesis])
+        real, peer._reader = peer._reader, asyncio.StreamReader()
+        inventory = (2).to_bytes(4, "little") + bytes(32)
+        payload = ser_vector([inventory])
+        message = (
+            REGTEST.magic
+            + b"inv".ljust(12, b"\x00")
+            + len(payload).to_bytes(4, "little")
+            + hash256(payload)[:4]
+            + payload
+        )
+        for part in (message[:10], message[10:30]):
+            peer._reader.feed_data(part)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(peer.wait_for_block(), 0.05)
+        peer._reader.feed_data(message[30:])
+        await asyncio.wait_for(peer.wait_for_block(), 1)
+        # Each block is only announced once
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(peer.wait_for_block(), 0.05)
+        peer._reader = real
+        assert await peer.get_headers([genesis])
+        await peer.close()
+
+    asyncio.run(run())
 
 
 def test_node_without_filters(tmp_path):

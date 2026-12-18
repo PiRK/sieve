@@ -21,6 +21,7 @@ libsecp256k1 with eCash's Schnorr signatures:
 
     sieve create
     sieve sync --peer my.node:8333
+    sieve watch --peer my.node:8333
     sieve address
     sieve send ecash:q... 1000 --peer my.node:8333
     sieve restore --birthday 2026-01-31
@@ -29,6 +30,9 @@ libsecp256k1 with eCash's Schnorr signatures:
 
 The wallet is stored in `wallet.sieve`, see `sieve --help` to change that. Without
 `--peer`, the nodes are found with the DNS seeds.
+
+`sieve sync` finds the new transactions and stops, while `sieve watch` stays connected
+and shows them when they are mined. Other commands can be used at the same time.
 
 The backup of a wallet is its seed phrase. Write it down with the birthday, which
 makes restoring much faster. `sieve create` shows both, and `sieve seed` shows them

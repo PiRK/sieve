@@ -7,10 +7,13 @@ blocks without downloading them again.
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import os
 import sqlite3
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+import time
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from .primitives import BlockHeader, Transaction
@@ -52,8 +55,9 @@ class StoreError(Exception):
 
 
 class Store:
-    def __init__(self, db: sqlite3.Connection):
+    def __init__(self, db: sqlite3.Connection, path: Path):
         self._db = db
+        self._path = path
 
     @classmethod
     def create(cls, path: Path) -> Store:
@@ -84,10 +88,35 @@ class Store:
     @classmethod
     def _connect(cls, path: Path) -> Store:
         # Transactions are always explicit, see transaction()
-        return cls(sqlite3.connect(path, isolation_level=None))
+        return cls(sqlite3.connect(path, isolation_level=None), path)
 
     def close(self) -> None:
         self._db.close()
+
+    @asynccontextmanager
+    async def lock(self, timeout: float | None = None) -> AsyncIterator[None]:
+        """Prevent other processes from syncing this wallet or spending its coins.
+
+        This is for operations made of several database transactions.
+        """
+        # SQLite's own locks would be lost if we locked the database file itself.
+        path = self._path.with_name(self._path.name + ".lock")
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        try:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as e:
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise StoreError(
+                            f"{self._path} is used by another sieve command"
+                        ) from e
+                await asyncio.sleep(0.1)
+            yield
+        finally:
+            os.close(fd)
 
     @contextmanager
     def transaction(self) -> Iterator[None]:

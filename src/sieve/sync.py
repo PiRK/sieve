@@ -48,12 +48,20 @@ BIRTHDAY_MARGIN = 2 * 24 * 3600
 # block takes some time to reach all the peers, and then to have its filter computed.
 FILTER_RETRY_DELAYS = (0.2, 0.5, 1, 2, 4)
 
+# How long to wait for a new block before checking that there is none, in seconds
+MAX_WAIT_FOR_BLOCK = 20 * 60
+
 # Called with a description, the number of blocks done and the total
 Progress = Callable[[str, int, int], None]
 
 
 class SyncError(Exception):
     pass
+
+
+class NoPeers(SyncError):
+    def __init__(self) -> None:
+        super().__init__("no usable peer")
 
 
 class FilterConflict(SyncError):
@@ -82,10 +90,37 @@ class Synchronizer:
             except PeerError as e:
                 await self._drop(peer, e)
         if not self.peers:
-            raise SyncError("no usable peer")
+            raise NoPeers
         self._init_start_height()
         await self._sync_filters()
         await self._scan()
+
+    async def wait_for_block(self) -> None:
+        """Wait until a peer announces a block, or until there is no peer left.
+
+        Also return after a while without any announcement, so that we check whether
+        we missed something.
+        """
+        with suppress(TimeoutError):
+            async with asyncio.timeout(MAX_WAIT_FOR_BLOCK):
+                while self.peers and not await self._wait_for_any_peer():
+                    pass
+
+    async def _wait_for_any_peer(self) -> bool:
+        """Return False if a peer was dropped instead of announcing a block."""
+        tasks = {asyncio.create_task(p.wait_for_block()): p for p in self.peers}
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        for peer, result in zip(tasks.values(), results, strict=True):
+            if isinstance(result, PeerError):
+                await self._drop(peer, result)
+            elif isinstance(result, Exception):
+                raise result
+        return None in results
 
     async def broadcast(self, tx: Transaction) -> int:
         """Return the number of peers that received the transaction."""
@@ -116,7 +151,7 @@ class Synchronizer:
                 return await request(peer)
             except PeerError as e:
                 await self._drop(peer, e)
-        raise SyncError("no usable peer")
+        raise NoPeers
 
     # Headers
 
@@ -308,7 +343,7 @@ class Synchronizer:
             else:
                 answers.append(result)
         if not answers:
-            raise SyncError("no usable peer")
+            raise NoPeers
         if any(answer != answers[0] for answer in answers):
             raise FilterConflict(
                 f"the peers disagree about the filters of blocks {height} to "

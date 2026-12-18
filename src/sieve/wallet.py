@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 import secrets
 import time
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -180,6 +181,13 @@ class Wallet:
         }
         self._find_first_unused()
 
+    @asynccontextmanager
+    async def exclusive(self, timeout: float | None = None) -> AsyncIterator[None]:
+        """Lock the wallet, and get the changes made by other processes."""
+        async with self.store.lock(timeout):
+            self.reload()
+            yield
+
     def seed_phrase(self, password: str) -> str:
         encrypted = self.store.get("encrypted_seed")
         if encrypted is None:
@@ -338,14 +346,14 @@ class Wallet:
                 )
         return coins
 
-    def _tip_height(self) -> int:
+    @property
+    def tip_height(self) -> int:
         heights = self.store.header_range()
         return heights[1] if heights else 0
 
     def _is_immature(self, coin: Coin) -> bool:
         return coin.is_coinbase and (
-            coin.height is None
-            or self._tip_height() + 1 - coin.height < COINBASE_MATURITY
+            coin.height is None or self.tip_height + 1 - coin.height < COINBASE_MATURITY
         )
 
     def _is_spendable(self, coin: Coin) -> bool:

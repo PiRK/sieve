@@ -9,8 +9,8 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, closing, suppress
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -25,12 +25,15 @@ from .p2p import Peer, PeerError, probe, resolve_seeds
 from .params import NETWORKS, Network
 from .serialize import hash_to_hex
 from .store import StoreError
-from .sync import SyncError, Synchronizer
-from .wallet import DEFAULT_FEE_RATE, PaymentError, Wallet
+from .sync import NoPeers, SyncError, Synchronizer
+from .wallet import DEFAULT_FEE_RATE, HistoryEntry, PaymentError, Wallet
 
 SATS_PER_XEC = 100
 # Enough to notice a peer that lies about filters
 WANTED_PEERS = 3
+# In seconds
+LOCK_TIMEOUT = 10
+MAX_RECONNECT_DELAY = 60
 
 
 class UsageError(Exception):
@@ -107,19 +110,27 @@ async def connect(args: argparse.Namespace, network: Network) -> list[Peer]:
     return peers
 
 
-async def sync_wallet(args: argparse.Namespace, wallet: Wallet) -> Synchronizer:
-    """Sync, and return the synchronizer with its connections still open."""
-    peers = await connect(args, wallet.network)
-    synchronizer = Synchronizer(wallet, peers, show_progress)
-    try:
-        await synchronizer.sync()
-        # Our payments may have been forgotten by the nodes, or never received.
-        for tx in wallet.unconfirmed_txs():
-            await synchronizer.broadcast(tx)
-    except BaseException:
-        await synchronizer.close()
-        raise
-    return synchronizer
+async def update(synchronizer: Synchronizer, wallet: Wallet) -> None:
+    await synchronizer.sync()
+    # Our payments may have been forgotten by the nodes, or never received.
+    for tx in wallet.unconfirmed_txs():
+        await synchronizer.broadcast(tx)
+
+
+@asynccontextmanager
+async def synced_wallet(
+    args: argparse.Namespace,
+) -> AsyncIterator[tuple[Wallet, Synchronizer]]:
+    """Open and sync the wallet, and lock it until the end of this context."""
+    with closing(Wallet.open(args.wallet)) as wallet:
+        peers = await connect(args, wallet.network)
+        synchronizer = Synchronizer(wallet, peers, show_progress)
+        try:
+            async with wallet.exclusive(LOCK_TIMEOUT):
+                await update(synchronizer, wallet)
+                yield wallet, synchronizer
+        finally:
+            await synchronizer.close()
 
 
 # Commands
@@ -217,53 +228,115 @@ def cmd_balance(args: argparse.Namespace) -> None:
         print_balance(wallet)
 
 
+def print_transaction(entry: HistoryEntry) -> None:
+    status = "pending" if entry.height is None else str(entry.height)
+    amount = format_xec(entry.delta_sats)
+    print(f"{status:>8}  {amount:>24}  {hash_to_hex(entry.txid)}", flush=True)
+
+
 def cmd_history(args: argparse.Namespace) -> None:
     with closing(Wallet.open(args.wallet)) as wallet:
         for entry in wallet.history():
-            status = "pending" if entry.height is None else str(entry.height)
-            amount = format_xec(entry.delta_sats)
-            print(f"{status:>8}  {amount:>24}  {hash_to_hex(entry.txid)}")
+            print_transaction(entry)
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
     async def run() -> None:
-        with closing(Wallet.open(args.wallet)) as wallet:
-            synchronizer = await sync_wallet(args, wallet)
-            await synchronizer.close()
-            heights = wallet.store.header_range()
-            assert heights is not None
-            print(f"Block height: {heights[1]}")
+        async with synced_wallet(args) as (wallet, _):
+            print(f"Block height: {wallet.tip_height}")
             print_balance(wallet)
 
     asyncio.run(run())
 
 
-def cmd_send(args: argparse.Namespace) -> None:
+def cmd_watch(args: argparse.Namespace) -> None:
     async def run() -> None:
         with closing(Wallet.open(args.wallet)) as wallet:
-            sats = None if args.amount == "max" else parse_xec(args.amount)
-            # Don't risk spending coins that were already spent with the same seed
-            synchronizer = await sync_wallet(args, wallet)
+            peers = await connect(args, wallet.network)
+            # Those that we lose are replaced by themselves, as it is hard to find
+            # others that serve filters.
+            addresses = (
+                [parse_peer(p, wallet.network) for p in args.peer]
+                if args.peer
+                else [(p.host, p.port) for p in peers]
+            )
+            synchronizer = Synchronizer(wallet, peers, show_progress)
             try:
-                payment = wallet.build_payment(args.address, sats, args.fee_rate)
-                sent = sum(c.output.sats for c in payment.coins) - payment.fee
-                if sats is None:
-                    sats = sent
-                print(f"To:     {args.address}")
-                print(f"Amount: {format_xec(sats)}")
-                print(f"Fee:    {format_xec(payment.fee)}")
-                if not args.yes and input("Send? [y/N] ").strip().lower() != "y":
-                    print("Cancelled")
-                    return
-                tx = wallet.sign(payment, ask_password())
-                # Saved first: if we crash while broadcasting, the coins must not be
-                # used for another payment. Each sync broadcasts it again.
-                with wallet.store.transaction():
-                    wallet.add_unconfirmed_tx(tx)
-                count = await synchronizer.broadcast(tx)
-                print(f"Sent to {count} peers: {hash_to_hex(tx.txid)}")
+                await watch(wallet, synchronizer, addresses)
             finally:
                 await synchronizer.close()
+
+    # Interrupting it is the normal way to stop.
+    with suppress(KeyboardInterrupt):
+        asyncio.run(run())
+
+
+async def watch(
+    wallet: Wallet, synchronizer: Synchronizer, addresses: list[tuple[str, int]]
+) -> None:
+    async def reconnect() -> None:
+        connected = {(p.host, p.port) for p in synchronizer.peers}
+        missing = [a for a in addresses if a not in connected]
+        synchronizer.peers += (await probe(missing, wallet.network))[0]
+
+    async with wallet.exclusive():
+        await update(synchronizer, wallet)
+        print(f"Block height: {wallet.tip_height}")
+        print_balance(wallet)
+        print("Waiting for new blocks, press Ctrl+C to stop", flush=True)
+        height = wallet.tip_height
+        known = {entry.txid: entry for entry in wallet.history()}
+
+    delay = 1
+    while True:
+        await synchronizer.wait_for_block()
+        if not synchronizer.peers:
+            if delay == 1:
+                print("All the connections are lost, trying again", flush=True)
+            await asyncio.sleep(delay)
+            delay = min(2 * delay, MAX_RECONNECT_DELAY)
+            await reconnect()
+            if not synchronizer.peers:
+                continue
+        try:
+            async with wallet.exclusive():
+                await update(synchronizer, wallet)
+                if wallet.tip_height != height:
+                    height = wallet.tip_height
+                    print(f"Block height: {height}", flush=True)
+                current = {entry.txid: entry for entry in wallet.history()}
+        except NoPeers:
+            continue
+        delay = 1
+        for txid, entry in current.items():
+            if entry != known.get(txid):
+                print_transaction(entry)
+        for txid in known.keys() - current.keys():
+            print(f" dropped  {'':>24}  {hash_to_hex(txid)}", flush=True)
+        known = current
+        await reconnect()
+
+
+def cmd_send(args: argparse.Namespace) -> None:
+    async def run() -> None:
+        sats = None if args.amount == "max" else parse_xec(args.amount)
+        # Sync first, to not spend coins that were already spent with the same seed
+        async with synced_wallet(args) as (wallet, synchronizer):
+            payment = wallet.build_payment(args.address, sats, args.fee_rate)
+            sent = sum(c.output.sats for c in payment.coins) - payment.fee
+            print(f"To:     {args.address}")
+            print(f"Amount: {format_xec(sent if sats is None else sats)}")
+            print(f"Fee:    {format_xec(payment.fee)}")
+            if not args.yes and input("Send? [y/N] ").strip().lower() != "y":
+                print("Cancelled")
+                return
+            tx = wallet.sign(payment, ask_password())
+            # Saved first: if we crash while broadcasting, the coins must not be used
+            # for another payment. Each sync broadcasts it again.
+            with wallet.store.transaction():
+                wallet.add_unconfirmed_tx(tx)
+            count = await synchronizer.broadcast(tx)
+            print(f"Sent to {count} peers: {hash_to_hex(tx.txid)}")
 
     asyncio.run(run())
 
@@ -336,6 +409,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("balance", cmd_balance, "show the balance, as of the last sync")
     add("history", cmd_history, "list the transactions, as of the last sync")
     add("sync", cmd_sync, "find the new transactions", peers=True)
+    add("watch", cmd_watch, "sync, then show the new transactions", peers=True)
     send = add("send", cmd_send, "send a payment", peers=True)
     send.add_argument("address")
     send.add_argument("amount", help="the amount in XEC, or max")
