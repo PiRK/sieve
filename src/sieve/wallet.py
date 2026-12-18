@@ -289,6 +289,9 @@ class Wallet:
         except ValueError:
             return None
 
+    def is_our_address(self, address: str) -> bool:
+        return decode_address(self.network.address_prefix, address) in self._paths
+
     def addresses(self) -> list[AddressInfo]:
         """All our addresses, in the order in which they are used."""
         txs: dict[bytes, set[bytes]] = {script: set() for script in self._paths}

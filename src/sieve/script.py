@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import IntEnum
+from functools import lru_cache
 
 from .serialize import hash160
 
@@ -69,6 +70,7 @@ def _expand_prefix(prefix: str) -> bytes:
     return bytes(ord(c) & 0x1F for c in prefix) + b"\x00"
 
 
+@lru_cache(maxsize=20_000)
 def encode_address(prefix: str, script: bytes) -> str:
     """Return the cash address of a P2PKH or P2SH script."""
     for type_, hash_ in (

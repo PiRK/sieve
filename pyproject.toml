@@ -17,16 +17,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+gui = ["PySide6-Essentials>=6.6", "qrcode>=7.4"]
 dev = ["pytest>=8", "ruff", "mypy"]
 
 [project.scripts]
 sieve = "sieve.cli:main"
 
+[project.gui-scripts]
+sieve-gui = "sieve.gui:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-sieve = ["_lib/*", "py.typed"]
+sieve = ["_lib/*", "gui/images/*", "py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -42,3 +46,7 @@ python_version = "3.11"
 mypy_path = "src"
 packages = ["sieve"]
 strict = true
+
+[[tool.mypy.overrides]]
+module = "qrcode"
+ignore_missing_imports = true

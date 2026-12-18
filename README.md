@@ -15,9 +15,21 @@ Python 3.11 or later is needed, and the source code of Bitcoin ABC to build
 libsecp256k1 with eCash's Schnorr signatures:
 
     contrib/build_libsecp256k1.sh /path/to/bitcoin-abc
-    pip install -e .
+    pip install -e .[gui]
 
-## Usage
+Without `[gui]`, only the command line is installed.
+
+## Graphical interface
+
+    sieve-gui
+
+It shows the history, addresses and coins of a wallet, with more actions in the menu of
+the right button. It can also send and receive, and create or restore a wallet. It stays
+connected to the nodes, and uses the same files as the command line.
+
+If no node is found, choose one in Network > Nodes, or with `sieve-gui --peer my.node`.
+
+## Command line
 
     sieve create
     sieve sync --peer my.node:8333
