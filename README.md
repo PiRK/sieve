@@ -30,11 +30,19 @@ libsecp256k1 with eCash's Schnorr signatures:
     sieve seed
     sieve peers
 
-The wallet is stored in `wallet.sieve`, see `sieve --help` to change that. Without
-`--peer`, the nodes are found with the DNS seeds.
+Without `--peer`, the nodes are found with the DNS seeds.
 
-The block headers and filters are in `~/.local/share/sieve`, and shared by all your
-wallets. This directory can be deleted: what is needed is downloaded again.
+The files are in the data directory of the user, see `--data-dir` to change it:
+
+- Linux: `~/.local/share/sieve`
+- macOS: `~/Library/Application Support/Sieve`
+- Windows: `%LOCALAPPDATA%\Sieve`
+
+`wallet.sieve` is the default wallet. Use `-w` for another file, anywhere. The block
+headers and filters are in `mainnet.chain`, and shared by all your wallets. Only the
+`.chain` files can be deleted safely: what is needed is downloaded again.
+
+Sieve has only been tested on Linux, and it does not run on Windows yet.
 
 `sieve sync` finds the new transactions and stops, while `sieve watch` stays connected
 and shows them when they are mined. Other commands can be used at the same time.

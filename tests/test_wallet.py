@@ -3,6 +3,7 @@
 import itertools
 import stat
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +16,7 @@ from sieve.keys import (
     encrypt,
 )
 from sieve.params import MAINNET, REGTEST
+from sieve.paths import default_data_dir
 from sieve.primitives import (
     NULL_HASH,
     OutPoint,
@@ -363,7 +365,8 @@ def run_cli(monkeypatch, capsys, path, *args, answers=(), **env):
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
     for name, value in {"SIEVE_PASSWORD": "pw", **env}.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr("sys.argv", ["sieve", "-w", str(path), *args])
+    wallet_option = ["-w", str(path)] if path else []
+    monkeypatch.setattr("sys.argv", ["sieve", *wallet_option, *args])
     cli.main()
     return capsys.readouterr().out
 
@@ -422,6 +425,45 @@ def test_seed_command(tmp_path, monkeypatch, capsys):
         sieve(f"r{i}", "restore", "--birthday", value, SIEVE_SEED_PHRASE=phrase)
         assert backup(sieve(f"r{i}", "seed")) == (phrase, value)
         assert sieve(f"r{i}", "address") == sieve("w", "address")
+
+
+def test_default_paths(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+
+    def data_dir(platform, **env):
+        with monkeypatch.context() as m:
+            m.setattr("sys.platform", platform)
+            for name in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+                m.delenv(name, raising=False)
+            for name, value in env.items():
+                m.setenv(name, str(value))
+            return default_data_dir()
+
+    other = tmp_path / "other"
+    assert data_dir("linux") == home / ".local/share/sieve"
+    assert data_dir("linux", XDG_DATA_HOME=other) == other / "sieve"
+    assert data_dir("linux", XDG_DATA_HOME="relative") == home / ".local/share/sieve"
+    assert data_dir("darwin") == home / "Library/Application Support/Sieve"
+    assert data_dir("win32") == home / "AppData/Local/Sieve"
+    assert data_dir("win32", LOCALAPPDATA=other) == other / "Sieve"
+
+    # The wallet does not depend on the current directory
+    directory = default_data_dir()
+    assert tmp_path in directory.parents
+    created = run_cli(monkeypatch, capsys, None, "create")
+    path = directory / "wallet.sieve"
+    assert f"Created {path}" in created
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    (tmp_path / "cwd").mkdir()
+    monkeypatch.chdir(tmp_path / "cwd")
+    address = run_cli(monkeypatch, capsys, None, "address")
+    assert address == run_cli(monkeypatch, capsys, path, "address")
+    with pytest.raises(SystemExit, match="already exists"):
+        run_cli(monkeypatch, capsys, None, "create")
+    # Another data directory has its own default wallet
+    created = run_cli(monkeypatch, capsys, None, "--data-dir", str(other), "create")
+    assert f"Created {other / 'wallet.sieve'}" in created
 
 
 def test_estimate_filters():

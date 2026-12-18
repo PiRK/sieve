@@ -26,6 +26,7 @@ from .keys import (
 )
 from .p2p import Peer, PeerError, probe, resolve_seeds
 from .params import NETWORKS, Network
+from .paths import default_data_dir
 from .serialize import hash_to_hex
 from .sync import NoPeers, SyncError, Synchronizer
 from .wallet import (
@@ -47,11 +48,6 @@ MAX_RECONNECT_DELAY = 60
 
 class UsageError(Exception):
     pass
-
-
-def default_data_dir() -> Path:
-    data_home = os.environ.get("XDG_DATA_HOME")
-    return (Path(data_home) if data_home else Path.home() / ".local/share") / "sieve"
 
 
 def format_xec(sats: int) -> str:
@@ -530,14 +526,14 @@ def build_parser() -> argparse.ArgumentParser:
         "-w",
         "--wallet",
         type=Path,
-        default=Path("wallet.sieve"),
-        help="the wallet file (default: %(default)s)",
+        help="the wallet file (default: wallet.sieve in the data directory)",
     )
     parser.add_argument(
         "--data-dir",
         type=Path,
         default=default_data_dir(),
-        help="where to keep the blocks shared by the wallets (default: %(default)s)",
+        help="where to keep the default wallet, and the blocks shared by all the "
+        "wallets (default: %(default)s)",
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -627,6 +623,9 @@ def main() -> None:
         format="%(levelname)s: %(message)s",
     )
     try:
+        if args.wallet is None:
+            args.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            args.wallet = args.data_dir / "wallet.sieve"
         args.function(args)
     except (
         InvalidSeedPhrase,
