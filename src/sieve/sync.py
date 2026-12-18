@@ -14,7 +14,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import suppress
 from functools import partial
 from typing import TypeVar
@@ -29,7 +30,7 @@ from .p2p import (
     PeerError,
 )
 from .pow import bits_to_target, expected_bits, work
-from .primitives import BlockHeader, Transaction
+from .primitives import Block, BlockHeader, Transaction
 from .serialize import DeserializationError, hash256, hash_to_hex
 from .wallet import Wallet
 
@@ -94,6 +95,22 @@ class Synchronizer:
         self._init_start_height()
         await self._sync_filters()
         await self._scan()
+
+    async def count_payments(self, scripts: Sequence[bytes]) -> Counter[bytes]:
+        """Search scripts that are not in the wallet, after a sync.
+
+        Return the number of outputs of each one.
+        """
+        start = self._store.get_int("start_height")
+        assert start is not None
+        tip = self._tip()
+        counts: Counter[bytes] = Counter()
+        for first in range(start, tip + 1, MAX_FILTERS):
+            self._progress("blocks", first - start, tip - start + 1)
+            last = min(first + MAX_FILTERS - 1, tip)
+            async for _, block in self._matching_blocks(scripts, first, last):
+                counts.update(o.script for tx in block.txs for o in tx.outputs)
+        return Counter({script: counts[script] for script in scripts})
 
     async def wait_for_block(self) -> None:
         """Wait until a peer announces a block, or until there is no peer left.
@@ -400,8 +417,10 @@ class Synchronizer:
             self._progress("blocks", lowest - start + 1, tip - start + 1)
             await self._scan_blocks(groups[lowest], lowest + 1, last)
 
-    async def _scan_blocks(self, scripts: list[bytes], first: int, last: int) -> None:
-        """Search scripts in a range of blocks. Stop early if there are new ones."""
+    async def _matching_blocks(
+        self, scripts: Sequence[bytes], first: int, last: int
+    ) -> AsyncIterator[tuple[int, Block]]:
+        """Download the blocks of this range that may involve these scripts."""
         rows = list(self._store.filters(first, last))
         if len(rows) != last - first + 1:
             raise SyncError("some block filters are missing from the wallet file")
@@ -413,7 +432,11 @@ class Synchronizer:
                 # The peers agreed about this filter, so there is no better one.
                 raise FilterConflict(f"block {height} has an invalid filter") from e
             header = self._store.header(height)
-            block = await self._ask_any(partial(Peer.get_block, header=header))
+            yield height, await self._ask_any(partial(Peer.get_block, header=header))
+
+    async def _scan_blocks(self, scripts: list[bytes], first: int, last: int) -> None:
+        """Search scripts in a range of blocks. Stop early if there are new ones."""
+        async for height, block in self._matching_blocks(scripts, first, last):
             known_scripts = len(self._store.scripts())
             try:
                 with self._store.transaction():

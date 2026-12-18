@@ -238,6 +238,10 @@ class Store:
             ((height, script) for script in scripts),
         )
 
+    def delete_scripts_and_txs(self) -> None:
+        self._db.execute("DELETE FROM scripts")
+        self._db.execute("DELETE FROM txs")
+
     # Transactions
 
     def txs(self) -> list[tuple[Transaction, int | None, int]]:

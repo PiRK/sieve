@@ -9,24 +9,32 @@ import logging
 import os
 import sys
 import time
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, closing, suppress
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .keys import (
+    COMMON_ACCOUNT_PATHS,
+    DEFAULT_ACCOUNT_PATH,
     InvalidSeedPhrase,
+    Seed,
     WrongPassword,
-    generate_seed_phrase,
-    normalize_seed_phrase,
 )
 from .p2p import Peer, PeerError, probe, resolve_seeds
 from .params import NETWORKS, Network
 from .serialize import hash_to_hex
 from .store import StoreError
 from .sync import NoPeers, SyncError, Synchronizer
-from .wallet import DEFAULT_FEE_RATE, HistoryEntry, PaymentError, Wallet
+from .wallet import (
+    DEFAULT_FEE_RATE,
+    GAP_LIMIT,
+    HistoryEntry,
+    PaymentError,
+    Wallet,
+    first_scripts,
+)
 
 SATS_PER_XEC = 100
 # Enough to notice a peer that lies about filters
@@ -84,8 +92,18 @@ def ask_new_password() -> str:
 
 def show_progress(step: str, done: int, total: int) -> None:
     if sys.stderr.isatty():
-        end = "\r" if done < total else "\n"
-        print(f"Downloading {step}: {done}/{total}\x1b[K", end=end, file=sys.stderr)
+        text = f"\r\x1b[KDownloading {step}: {done}/{total}"
+        print(text, end="", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def progress_line() -> Iterator[None]:
+    """Erase the progress at the end, so that it does not mix with the output."""
+    try:
+        yield
+    finally:
+        if sys.stderr.isatty():
+            print("\r\x1b[K", end="", file=sys.stderr, flush=True)
 
 
 async def connect(args: argparse.Namespace, network: Network) -> list[Peer]:
@@ -111,7 +129,8 @@ async def connect(args: argparse.Namespace, network: Network) -> list[Peer]:
 
 
 async def update(synchronizer: Synchronizer, wallet: Wallet) -> None:
-    await synchronizer.sync()
+    with progress_line():
+        await synchronizer.sync()
     # Our payments may have been forgotten by the nodes, or never received.
     for tx in wallet.unconfirmed_txs():
         await synchronizer.broadcast(tx)
@@ -136,11 +155,26 @@ async def synced_wallet(
 # Commands
 
 
-def print_backup(wallet: Wallet, seed_phrase: str) -> None:
-    print(f"    Seed phrase: {seed_phrase}")
+def ask_passphrase() -> str:
+    if (passphrase := os.environ.get("SIEVE_PASSPHRASE")) is not None:
+        return passphrase
+    passphrase = getpass.getpass("BIP39 passphrase: ")
+    if getpass.getpass("Repeat the BIP39 passphrase: ") != passphrase:
+        raise UsageError("the passphrases are different")
+    return passphrase
+
+
+def print_backup(wallet: Wallet, seed: Seed) -> None:
+    print(f"    Seed phrase: {seed.phrase}")
+    if seed.passphrase:
+        print(f"    Passphrase:  {seed.passphrase}")
+    print(f"    Path:        {wallet.account_path}")
     if birthday := format_birthday(wallet):
         print(f"    Birthday:    {birthday}")
-    print("\nThe birthday is not secret. It makes restoring the wallet much faster.")
+    print(
+        "\nThe path and the birthday are not secret. The birthday makes restoring the "
+        "wallet much\nfaster."
+    )
 
 
 def format_birthday(wallet: Wallet) -> str | None:
@@ -154,26 +188,26 @@ def format_birthday(wallet: Wallet) -> str | None:
 
 def cmd_create(args: argparse.Namespace) -> None:
     password = ask_new_password()
-    seed_phrase = generate_seed_phrase()
+    seed = Seed.generate()
     with closing(
         Wallet.create(
             args.wallet,
             NETWORKS[args.network],
-            seed_phrase,
+            seed,
             password,
             birthday_time=int(time.time()),
         )
     ) as wallet:
         print(f"Created {args.wallet}\n")
         print("Write this down, and keep it secret. It is the backup of the wallet:\n")
-        print_backup(wallet, seed_phrase)
+        print_backup(wallet, seed)
         print(f"\nAddress: {wallet.address()}")
 
 
 def cmd_restore(args: argparse.Namespace) -> None:
     network = NETWORKS[args.network]
     phrase = os.environ.get("SIEVE_SEED_PHRASE") or getpass.getpass("Seed phrase: ")
-    seed_phrase = normalize_seed_phrase(phrase)
+    seed = Seed.from_phrase(phrase, ask_passphrase() if args.passphrase else "")
     birthday_time = birthday_height = None
     first_height = network.checkpoints[0].height + 1
     if args.birthday is None:
@@ -188,22 +222,91 @@ def cmd_restore(args: argparse.Namespace) -> None:
         birthday_time = int(date.timestamp())
     if birthday_height is not None and birthday_height < first_height:
         raise UsageError(f"blocks before height {first_height} are not supported")
-    Wallet.create(
-        args.wallet,
-        network,
-        seed_phrase,
-        ask_new_password(),
-        birthday_time=birthday_time,
-        birthday_height=birthday_height,
-    ).close()
-    print(f"Restored {args.wallet}. Run the sync command to find its transactions.")
+    with closing(
+        Wallet.create(
+            args.wallet,
+            network,
+            seed,
+            ask_new_password(),
+            account_path=args.path,
+            birthday_time=birthday_time,
+            birthday_height=birthday_height,
+        )
+    ) as wallet:
+        print(f"Restored {args.wallet}")
+        print(f"First address ({wallet.account_path}/0/0): {wallet.address()}\n")
+    print(
+        "If this is not the first address of your wallet, then the derivation path or "
+        "the\npassphrase is different. Run the find-path command to try common paths, "
+        "or else the\nsync command to find the transactions."
+    )
+    anchor = network.asert_anchor
+    if anchor and (
+        args.birthday is None
+        or (birthday_time is not None and birthday_time < anchor.parent_time)
+    ):
+        print(
+            f"\nWarning: the coins received before block {first_height} will not be "
+            "found, even if they\nare still there."
+        )
 
 
 def cmd_seed(args: argparse.Namespace) -> None:
     with closing(Wallet.open(args.wallet)) as wallet:
-        seed_phrase = wallet.seed_phrase(ask_password())
+        seed = wallet.seed(ask_password())
         print("Anyone who sees this seed phrase can spend your money:\n")
-        print_backup(wallet, seed_phrase)
+        print_backup(wallet, seed)
+
+
+def cmd_find_path(args: argparse.Namespace) -> None:
+    async def run() -> None:
+        with closing(Wallet.open(args.wallet)) as wallet:
+            seed = wallet.seed(ask_password())
+            paths = dict.fromkeys([wallet.account_path, *COMMON_ACCOUNT_PATHS])
+            scripts = {
+                path: first_scripts(seed.account(path), GAP_LIMIT) for path in paths
+            }
+            peers = await connect(args, wallet.network)
+            synchronizer = Synchronizer(wallet, peers, show_progress)
+            try:
+                async with wallet.exclusive(LOCK_TIMEOUT):
+                    await update(synchronizer, wallet)
+                    with progress_line():
+                        counts = await synchronizer.count_payments(
+                            [script for group in scripts.values() for script in group]
+                        )
+                    used = {
+                        path: count
+                        for path, group in scripts.items()
+                        if (count := sum(counts[script] for script in group))
+                    }
+                    path = choose_path(used, wallet.account_path)
+                    if path == wallet.account_path:
+                        print(f"The wallet uses {path}")
+                        return
+                    wallet.switch_account(seed, path)
+                    print(f"The wallet now uses {path}")
+                    await update(synchronizer, wallet)
+                    print_balance(wallet)
+            finally:
+                await synchronizer.close()
+
+    asyncio.run(run())
+
+
+def choose_path(used: dict[str, int], current: str) -> str:
+    if not used:
+        print("No payment was found with any of the common derivation paths")
+        return current
+    paths = list(used)
+    for number, (path, count) in enumerate(used.items(), 1):
+        print(f"{number}. {path:<18} {count} payments received")
+    answer = input(f"Path to use, from 1 to {len(paths)} [keep {current}]: ").strip()
+    if not answer:
+        return current
+    if not answer.isdecimal() or not 1 <= int(answer) <= len(paths):
+        raise UsageError(f"{answer} is not one of the choices")
+    return paths[int(answer) - 1]
 
 
 def cmd_address(args: argparse.Namespace) -> None:
@@ -404,7 +507,23 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="HEIGHT|YYYY-MM-DD",
         help="don't search transactions before this. The sync is much faster with it",
     )
-    add("seed", cmd_seed, "show the seed phrase and birthday, to back them up")
+    restore.add_argument(
+        "--path",
+        default=DEFAULT_ACCOUNT_PATH,
+        help="the derivation path of the account (default: %(default)s)",
+    )
+    restore.add_argument(
+        "--passphrase",
+        action="store_true",
+        help="ask for the BIP39 passphrase that extends the seed phrase",
+    )
+    add(
+        "find-path",
+        cmd_find_path,
+        "search payments with the derivation paths of other wallets, to use one",
+        peers=True,
+    )
+    add("seed", cmd_seed, "show what is needed to restore the wallet")
     add("address", cmd_address, "show an unused receiving address")
     add("balance", cmd_balance, "show the balance, as of the last sync")
     add("history", cmd_history, "list the transactions, as of the last sync")

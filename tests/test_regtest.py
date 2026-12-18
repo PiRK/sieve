@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 from mnemonic import Mnemonic
 
-from sieve.keys import account_key
+from sieve.keys import DEFAULT_ACCOUNT_PATH, Seed
 from sieve.p2p import NotAvailable, Peer, PeerError, probe
 from sieve.params import REGTEST
 from sieve.primitives import BlockHeader, Transaction, TxOutput
@@ -137,7 +137,7 @@ def wallet(tmp_path, node):
 
 def new_wallet(path, entropy=None, height=1):
     phrase = Mnemonic("english").to_mnemonic(entropy) if entropy else PHRASE
-    return Wallet.create(path, REGTEST, phrase, "pw", birthday_height=height)
+    return Wallet.create(path, REGTEST, Seed(phrase), "pw", birthday_height=height)
 
 
 def run_sync(wallet, *nodes, broadcast=None, peer_class=Peer):
@@ -226,9 +226,9 @@ def test_restore(node, wallet, tmp_path):
     run_sync(wallet, node)
     assert wallet.balance().confirmed == 307 * SATS
 
-    phrase = wallet.seed_phrase("pw")
+    seed = wallet.seed("pw")
     restored = Wallet.create(
-        tmp_path / "restored", REGTEST, phrase, "other", birthday_height=1
+        tmp_path / "restored", REGTEST, seed, "other", birthday_height=1
     )
     run_sync(restored, node)
     assert restored.balance() == wallet.balance()
@@ -241,7 +241,7 @@ def test_restore(node, wallet, tmp_path):
 def test_back_scan(node, wallet):
     """New addresses are searched in the blocks that were already scanned."""
     # Both are unknown until the payment to the address 39 is found
-    account = account_key(wallet.seed_phrase("pw"))
+    account = wallet.seed("pw").account(DEFAULT_ACCOUNT_PATH)
     far = [p2pkh_script(account.derive((0, i)).pubkey) for i in (50, 39)]
     for script in far:
         node.rpc("sendtoaddress", encode_address("ecregtest", script), 10)
@@ -431,6 +431,57 @@ def test_cli(node, tmp_path):
     assert sieve("history", wallet="restored") == sieve("history")
     assert "1 with block filters" in sieve("peers", "--network=regtest", peer)
     sieve("sync", "--peer=127.0.0.1:1", error="none of the 1 nodes")
+
+
+def test_find_path(node, tmp_path):
+    """Coins of other wallets are found and can be spent"""
+    seed = Seed(Mnemonic("spanish").generate(), "passphrase")
+
+    def sieve(*args, answer=None):
+        result = subprocess.run(
+            [sys.executable, "-m", "sieve", "-w", tmp_path / "w", *args],
+            input=answer,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "PYTHONPATH": str(Path(__file__).parents[1] / "src"),
+                "SIEVE_PASSWORD": "pw",
+                "SIEVE_SEED_PHRASE": seed.phrase,
+                "SIEVE_PASSPHRASE": seed.passphrase,
+            },
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    peer = f"--peer=127.0.0.1:{node.port}"
+    restored = sieve("restore", "--network=regtest", "--passphrase")
+    assert "Warning" not in restored
+    assert "No payment was found" in sieve("find-path", peer)
+
+    for path, index, amount in (
+        ("m/44'/899'/0'", 19, 700),
+        ("m/44'/899'/0'", 2, 300),
+        ("m/0'", 0, 50),
+    ):
+        script = p2pkh_script(seed.account(path).derive((0, index)).pubkey)
+        node.rpc("sendtoaddress", encode_address("ecregtest", script), amount)
+    node.generate(1)
+    # Keep the current path
+    output = sieve("find-path", peer, answer="\n")
+    assert "1. m/44'/899'/0'      2 payments" in output
+    assert "2. m/0'               1 payments" in output
+    assert "The wallet uses m/44'/1899'/0'" in output
+    assert "Balance:      0.00 XEC" in sieve("balance")
+
+    assert "1,000.00 XEC" in sieve("find-path", peer, answer="1\n")
+    destination = node.rpc("getnewaddress")
+    txid = sieve("send", destination, "max", peer, "--yes").split()[-1]
+    wait_for_mempool(node, hash_from_hex(txid))
+    node.generate(1)
+    assert "50.00 XEC" in sieve("find-path", peer, answer="2\n")
+    assert "Path:        m/0'" in sieve("seed")
 
 
 class Watcher:

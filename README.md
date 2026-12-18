@@ -25,6 +25,7 @@ libsecp256k1 with eCash's Schnorr signatures:
     sieve address
     sieve send ecash:q... 1000 --peer my.node:8333
     sieve restore --birthday 2026-01-31
+    sieve find-path --peer my.node:8333
     sieve seed
     sieve peers
 
@@ -37,6 +38,24 @@ and shows them when they are mined. Other commands can be used at the same time.
 The backup of a wallet is its seed phrase. Write it down with the birthday, which
 makes restoring much faster. `sieve create` shows both, and `sieve seed` shows them
 again.
+
+## Restoring the wallet of another program
+
+Any BIP39 seed phrase can be restored, in all the languages of BIP39. Use
+`--passphrase` if it is extended with a passphrase, and `--path` if you know the
+derivation path of the account:
+
+    sieve restore --passphrase --path "m/44'/899'/0'"
+
+Compare the first address that it shows with the one of your wallet. If you don't know
+the path, `sieve find-path` searches payments with the same common paths as Electrum
+ABC, and lets you choose one of them.
+
+The addresses must be P2PKH, at `<path>/0/*` for the receiving addresses and
+`<path>/1/*` for the change. The seed phrases made by Electrum with its own format are
+not BIP39, so they are not supported.
+
+## Nodes
 
 Nodes only serve block filters with these options, which are off by default:
 
@@ -64,9 +83,9 @@ sees which blocks are downloaded, and which transactions are sent.
   sent again at each sync, and there is no command to cancel it.
 - eTokens are not supported. The coins of any transaction that may carry some are
   locked, so that they are not burned.
-- Single account, at `m/44'/1899'/0'`, with P2PKH addresses. BIP39 passphrases are
-  not supported.
-- Only the blocks after November 2020 can be searched.
+- Only one account for each wallet file.
+- Only the blocks after November 2020 can be searched. Coins received before are not
+  found, even if they are still there.
 
 ## Tests
 

@@ -11,7 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import secp256k1
-from .keys import ExtendedKey, WrongPassword, account_key, decrypt, encrypt
+from .keys import (
+    DEFAULT_ACCOUNT_PATH,
+    ExtendedKey,
+    Seed,
+    WrongPassword,
+    format_path,
+    parse_path,
+)
 from .params import NETWORKS, Network
 from .primitives import (
     SIGHASH_ALL_FORKID,
@@ -107,10 +114,7 @@ class Wallet:
         if network is None or chain_keys is None:
             raise ValueError("the wallet file is incomplete")
         self.network: Network = NETWORKS[network.decode()]
-        self._chain_keys = [
-            ExtendedKey(chain_keys[i : i + 33], chain_keys[i + 33 : i + 65])
-            for i in (0, 65)
-        ]
+        self._chain_keys: list[ExtendedKey] = []
         self._paths: dict[bytes, KeyPath] = {}
         self._txs: dict[bytes, _WalletTx] = {}
         # These two are derived from the transactions, to not search in all of them
@@ -124,28 +128,20 @@ class Wallet:
         cls,
         path: Path,
         network: Network,
-        seed_phrase: str,
+        seed: Seed,
         password: str,
         *,
+        account_path: str = DEFAULT_ACCOUNT_PATH,
         birthday_time: int | None = None,
         birthday_height: int | None = None,
     ) -> Wallet:
         """Create a wallet file. The blocks before its birthday are not searched."""
-        account = account_key(seed_phrase)
+        account = seed.account(account_path)
         store = Store.create(path)
         with store.transaction():
             store.set("network", network.name.encode())
-            store.set("encrypted_seed", encrypt(seed_phrase, password))
-            # These are not secret for our purpose: they can't spend, and let us
-            # sync without the password. Anyone with both one of them and one of its
-            # private keys could compute all the others, so never export those.
-            store.set(
-                "chain_keys",
-                b"".join(
-                    key.pubkey + key.chain_code
-                    for key in (account.child(RECEIVE), account.child(CHANGE))
-                ),
-            )
+            store.set("encrypted_seed", seed.encrypt(password))
+            _store_account(store, account, account_path)
             if birthday_time is not None:
                 store.set_int("birthday_time", birthday_time)
             if birthday_height is not None:
@@ -168,6 +164,9 @@ class Wallet:
             script: KeyPath(chain, index)
             for script, chain, index, _ in self.store.scripts()
         }
+        chain_keys = self.store.get("chain_keys")
+        assert chain_keys is not None
+        self._chain_keys = _parse_chain_keys(chain_keys)
         self._txs = {
             tx.txid: _WalletTx(tx, height, added_at)
             for tx, height, added_at in self.store.txs()
@@ -188,11 +187,31 @@ class Wallet:
             self.reload()
             yield
 
-    def seed_phrase(self, password: str) -> str:
+    def seed(self, password: str) -> Seed:
         encrypted = self.store.get("encrypted_seed")
         if encrypted is None:
             raise WrongPassword("this wallet has no seed")
-        return decrypt(encrypted, password)
+        return Seed.decrypt(encrypted, password)
+
+    @property
+    def account_path(self) -> str:
+        path = self.store.get("account_path")
+        return path.decode() if path else DEFAULT_ACCOUNT_PATH
+
+    def switch_account(self, seed: Seed, account_path: str) -> None:
+        """Use another derivation path. The wallet must then be synced again."""
+        if any(entry.height is None for entry in self._txs.values()):
+            raise PaymentError("wait until the pending transactions are in a block")
+        account = seed.account(account_path)
+        try:
+            with self.store.transaction():
+                self.store.delete_scripts_and_txs()
+                _store_account(self.store, account, account_path)
+                self.reload()
+                self._extend_addresses()
+        except BaseException:
+            self.reload()
+            raise
 
     # Addresses
 
@@ -455,7 +474,7 @@ class Wallet:
         return UnsignedPayment(tx, tuple(coins))
 
     def sign(self, payment: UnsignedPayment, password: str) -> Transaction:
-        account = account_key(self.seed_phrase(password))
+        account = self.seed(password).account(self.account_path)
         tx = payment.tx
         scripts = []
         for i, coin in enumerate(payment.coins):
@@ -482,6 +501,25 @@ class UnsignedPayment:
         return sum(c.output.sats for c in self.coins) - sum(
             o.sats for o in self.tx.outputs
         )
+
+
+def first_scripts(account: ExtendedKey, count: int) -> list[bytes]:
+    """The scripts of the first receiving addresses of an account"""
+    receive = account.child(RECEIVE)
+    return [p2pkh_script(receive.child(index).pubkey) for index in range(count)]
+
+
+def _store_account(store: Store, account: ExtendedKey, path: str) -> None:
+    store.set("account_path", format_path(parse_path(path)).encode())
+    # These are not secret for our purpose: they can't spend, and let us sync without
+    # the password. Anyone with both one of them and one of its private keys could
+    # compute all the others, so never export those.
+    keys = (account.child(RECEIVE), account.child(CHANGE))
+    store.set("chain_keys", b"".join(key.pubkey + key.chain_code for key in keys))
+
+
+def _parse_chain_keys(data: bytes) -> list[ExtendedKey]:
+    return [ExtendedKey(data[i : i + 33], data[i + 33 : i + 65]) for i in (0, 65)]
 
 
 def _tx_size(input_count: int, output_scripts: list[bytes]) -> int:

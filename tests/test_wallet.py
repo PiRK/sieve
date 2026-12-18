@@ -7,7 +7,13 @@ from datetime import UTC, date, datetime
 import pytest
 
 from sieve import cli, secp256k1
-from sieve.keys import InvalidSeedPhrase, WrongPassword, normalize_seed_phrase
+from sieve.keys import (
+    DEFAULT_ACCOUNT_PATH,
+    InvalidSeedPhrase,
+    Seed,
+    WrongPassword,
+    encrypt,
+)
 from sieve.params import REGTEST
 from sieve.primitives import (
     NULL_HASH,
@@ -29,7 +35,9 @@ _counter = itertools.count(1)
 
 @pytest.fixture
 def wallet(tmp_path):
-    wallet = Wallet.create(tmp_path / "w", REGTEST, PHRASE, "pw", birthday_height=1)
+    wallet = Wallet.create(
+        tmp_path / "w", REGTEST, Seed(PHRASE), "pw", birthday_height=1
+    )
     add_headers(wallet, 0, 200)
     yield wallet
     # What is updated with each transaction must be the same as when it is loaded
@@ -91,15 +99,15 @@ def check_signatures(payment, tx):
 
 def test_file(tmp_path):
     path = tmp_path / "w"
-    Wallet.create(path, REGTEST, PHRASE, "pw").close()
+    Wallet.create(path, REGTEST, Seed(PHRASE), "pw").close()
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert b"abandon" not in path.read_bytes()
     with pytest.raises(StoreError, match="already exists"):
-        Wallet.create(path, REGTEST, PHRASE, "pw")
+        Wallet.create(path, REGTEST, Seed(PHRASE), "pw")
     wallet = Wallet.open(path)
-    assert wallet.seed_phrase("pw") == PHRASE
+    assert wallet.seed("pw") == Seed(PHRASE)
     with pytest.raises(WrongPassword):
-        wallet.seed_phrase("PW")
+        wallet.seed("PW")
     wallet.close()
     with pytest.raises(StoreError, match="no wallet"):
         Wallet.open(tmp_path / "missing")
@@ -109,10 +117,51 @@ def test_file(tmp_path):
 
 
 def test_seed_phrase():
-    assert normalize_seed_phrase("  ABANDON " + "abandon\n" * 10 + "about ") == PHRASE
+    text = "  ABANDON " + "abandon\n" * 10 + "about "
+    assert Seed.from_phrase(text) == Seed(PHRASE)
+    assert "abandon" not in repr(Seed(PHRASE))
     for bad in ("abandon " * 12, "abandon", "", "sieve " * 12):
         with pytest.raises(InvalidSeedPhrase):
-            normalize_seed_phrase(bad)
+            Seed.from_phrase(bad)
+
+
+def test_wallet_without_path_or_passphrase(tmp_path):
+    """Files from before these were supported"""
+    path = tmp_path / "w"
+    wallet = Wallet.create(path, REGTEST, Seed(PHRASE), "pw")
+    address = wallet.address()
+    with wallet.store.transaction():
+        wallet.store.set("account_path", None)
+        wallet.store.set("encrypted_seed", encrypt(PHRASE, "pw"))
+    wallet.close()
+    wallet = Wallet.open(path)
+    assert wallet.seed("pw") == Seed(PHRASE)
+    assert wallet.account_path == DEFAULT_ACCOUNT_PATH
+    assert wallet.address() == address
+    wallet.close()
+
+
+def test_switch_account(wallet):
+    seed = wallet.seed("pw")
+    path = "m/44'/899'/0'"
+    first_address = wallet.address()
+    _, pending = (fund(wallet, 100_000), pay(wallet, 1000)[1])
+    wallet.add_unconfirmed_tx(pending)
+    with pytest.raises(PaymentError, match="pending"):
+        wallet.switch_account(seed, path)
+    wallet.add_block_txs([pending], 150)
+
+    wallet.switch_account(seed, "m/44h/899h/0h/")
+    assert wallet.account_path == path
+    assert wallet.history() == []
+    script = p2pkh_script(seed.account(path).derive((0, 0)).pubkey)
+    assert wallet.address() == encode_address("ecregtest", script) != first_address
+    # The payments are signed with the keys of the new path
+    fund(wallet, 50_000)
+    check_signatures(*pay(wallet, 1000))
+
+    wallet.switch_account(seed, DEFAULT_ACCOUNT_PATH)
+    assert wallet.address() == first_address
 
 
 def test_address_changes_after_use(wallet):
@@ -337,11 +386,25 @@ def test_seed_command(tmp_path, monkeypatch, capsys):
     created = sieve("w", "create")
     phrase, birthday = backup(created)
     assert before <= date.fromisoformat(birthday) <= datetime.now(UTC).date()
-    assert normalize_seed_phrase(phrase) == phrase
+    assert Seed.from_phrase(phrase).phrase == phrase
     assert backup(sieve("w", "seed")) == (phrase, birthday)
     with pytest.raises(SystemExit, match="wrong password"):
         sieve("w", "seed", SIEVE_PASSWORD="wrong")
     assert phrase not in capsys.readouterr().out
+
+    # The path and the passphrase are needed too
+    options = ("--path", "m/44h/899h/0h", "--passphrase")
+    env = {"SIEVE_SEED_PHRASE": phrase, "SIEVE_PASSPHRASE": "a  b "}
+    restored = sieve("p", "restore", *options, **env)
+    assert "First address (m/44'/899'/0'/0/0): ecash:" in restored
+    assert "Warning: the coins received before block 661649" in restored
+    shown = sieve("p", "seed")
+    assert "Passphrase:  a  b \n" in shown
+    assert "Path:        m/44'/899'/0'\n" in shown
+    assert sieve("p", "address") != sieve("w", "address")
+    with pytest.raises(SystemExit, match="not a valid derivation path"):
+        sieve("bad", "restore", "--path", "m/x", SIEVE_SEED_PHRASE=phrase)
+    assert not (tmp_path / "bad").exists()
 
     # The birthday is shown in a format that the restore command accepts
     for i, value in enumerate((birthday, "800000")):

@@ -5,10 +5,20 @@ import time
 from pathlib import Path
 
 import pytest
+from mnemonic import Mnemonic
 
 from sieve import secp256k1
 from sieve.gcs import filter_header, match_any, siphash
-from sieve.keys import HARDENED, ExtendedKey, account_key
+from sieve.keys import (
+    COMMON_ACCOUNT_PATHS,
+    HARDENED,
+    LANGUAGES,
+    ExtendedKey,
+    InvalidPath,
+    Seed,
+    format_path,
+    parse_path,
+)
 from sieve.params import MAINNET, NETWORKS, AsertAnchor
 from sieve.pow import asert_bits, bits_to_target, target_to_bits, work
 from sieve.primitives import (
@@ -29,6 +39,7 @@ from sieve.script import (
 from sieve.serialize import (
     DeserializationError,
     Reader,
+    hash160,
     hash256,
     hash_from_hex,
     ser_compact_size,
@@ -212,10 +223,97 @@ def test_bip32():
     assert "seckey" not in repr(key)
 
 
-def test_bip39_seed():
-    phrase = "abandon " * 11 + "about"
-    assert account_key(phrase).seckey is not None
-    # Private and public derivations are checked against the node in test_regtest
+def test_bip39_languages():
+    for language in LANGUAGES:
+        for size in (16, 20, 24, 28, 32):
+            phrase = Mnemonic(language).to_mnemonic(bytes(range(size)))
+            # Japanese phrases have another kind of space
+            assert Seed.from_phrase(phrase).phrase.split() == phrase.split()
+
+
+# Made with Electrum ABC: the language, size of the entropy (which is 00, 01, 02...),
+# passphrase and path, and the hashes of the keys of the first receiving address and the
+# 4th change address
+ELECTRUM_KEYS = [
+    (
+        "english",
+        16,
+        "",
+        "m/44'/899'/0'",
+        "f966d68a1b215285d87ce066c69c6c2bd2ba5768",
+        "f670b8f45c4693c1243d4e1c51c93dcd662eb1d8",
+    ),
+    (
+        "english",
+        32,
+        "TREZOR",
+        "m/44'/145'/0'",
+        "b953852bc920097a3d061c87b067f90cf5078491",
+        "e4e4038223defd9007ece92178e6dfa1e35d263d",
+    ),
+    (
+        "english",
+        16,
+        " é Ünï ",
+        "m/0'",
+        "3935cd55552a6ab90e29b212a8a783faf6b32f57",
+        "29423b2a3793a37203d255c784135e8204a4eacf",
+    ),
+    (
+        "spanish",
+        16,
+        "",
+        "m/44'/899'/0'",
+        "556afa49d32d248688c36223f3ee1c096381d6c4",
+        "2d39563eab9567985a13b156176fd4ab41f571eb",
+    ),
+    (
+        "japanese",
+        16,
+        "pass",
+        "m/44'/1899'/5'",
+        "1210b73a92192a305d73bbd0eb3c9933f086f4af",
+        "bf48e2a7545f997afecb57a501c21b0a70cac38e",
+    ),
+    (
+        "chinese_simplified",
+        20,
+        "",
+        "m/0",
+        "2159bfccc5ada615eeadef88827eea80829e96c5",
+        "365f865414a2f098f81593b4ca56b30439927a13",
+    ),
+    (
+        "portuguese",
+        24,
+        "x",
+        "m/44'/245'/0'/0",
+        "eeb48f7affa11eeafb8f5e48d47c7c406c0f86fc",
+        "a6414d579a8d98d8210a927994a3b35b20ce5581",
+    ),
+]
+
+
+@pytest.mark.parametrize("vector", ELECTRUM_KEYS, ids=lambda v: f"{v[0]}-{v[3]}")
+def test_same_keys_as_electrum_abc(vector):
+    language, size, passphrase, path, receive, change = vector
+    phrase = Mnemonic(language).to_mnemonic(bytes(range(size)))
+    account = Seed.from_phrase(phrase, passphrase).account(path)
+    assert hash160(account.derive((0, 0)).pubkey).hex() == receive
+    assert hash160(account.derive((1, 3)).pubkey).hex() == change
+
+
+def test_path():
+    assert parse_path("m/44'/1899h/0") == (44 | HARDENED, 1899 | HARDENED, 0)
+    assert parse_path("m") == parse_path("m/") == ()
+    for path in ("m", *COMMON_ACCOUNT_PATHS):
+        assert format_path(parse_path(path)) == path
+    for bad in (
+        *("", "/", "44'/0'", "m//0", "m/'", "m/0''", "m/0h'", "m/0'h", "m/-1", "m/+1"),
+        *("m/ 1", "m/1_0", "m/²", "m/a", "M/0", f"m/{1 << 31}", "m" + "/0" * 254),
+    ):
+        with pytest.raises(InvalidPath):
+            parse_path(bad)
 
 
 def test_schnorr():
