@@ -418,6 +418,29 @@ def test_nodes_dialog(window, monkeypatch):
     assert dialog.nodes == []
 
 
+def test_localhost_node(window):
+    dialog = NodesDialog(window, [])
+    assert dialog.port.value() == REGTEST.port and not dialog.port.isEnabled()
+    dialog.local.setChecked(True)
+    assert dialog.port.isEnabled() and not dialog.text.isEnabled()
+    dialog.accept()
+    assert dialog.result() and dialog.nodes == [f"127.0.0.1:{REGTEST.port}"]
+
+    dialog = NodesDialog(window, dialog.nodes)
+    assert dialog.local.isChecked() and dialog.port.isEnabled()
+    dialog.port.setValue(1234)
+    dialog.accept()
+    assert dialog.nodes == ["127.0.0.1:1234"]
+    assert NodesDialog(window, dialog.nodes).port.value() == 1234
+
+    # With other nodes, the list is needed
+    nodes = ["127.0.0.1:1234", "my.node"]
+    dialog = NodesDialog(window, nodes)
+    assert dialog.chosen.isChecked() and not dialog.port.isEnabled()
+    dialog.accept()
+    assert dialog.nodes == nodes
+
+
 def test_seed_password(window):
     dialog = SeedPasswordDialog(window)
     dialog.password.setText("wrong")

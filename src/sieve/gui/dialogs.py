@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QRadioButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -350,6 +351,8 @@ class WordGrid(QWidget):
 
 # Nodes and old blocks
 
+LOCALHOST = "127.0.0.1"
+
 
 class NodesDialog(Dialog):
     def __init__(self, window: MainWindow, nodes: list[str]):
@@ -372,18 +375,34 @@ class NodesDialog(Dialog):
                 "warning",
             )
         self.automatic = QRadioButton("&Find nodes automatically")
+        self.local = QRadioButton("Use &localhost, on port:")
+        self.port = QSpinBox()
+        self.port.setRange(1, 65535)
+        self.port.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.port.setValue(self._network.port)
+        self.port.setFixedWidth(90)
         self.chosen = QRadioButton("&Only use these nodes:")
         self.text = QPlainTextEdit()
         self.text.setPlaceholderText(f"my.node:{self._network.port}\n[2001:db8::1]")
         self.text.setFont(mono_font())
         self.text.setFixedHeight(90)
-        self.text.setPlainText("\n".join(nodes))
+        self.port.setEnabled(False)
+        self.text.setEnabled(False)
+        self.local.toggled.connect(self.port.setEnabled)
         self.chosen.toggled.connect(self.text.setEnabled)
-        self.automatic.setChecked(not nodes)
-        self.chosen.setChecked(bool(nodes))
-        self.text.setEnabled(bool(nodes))
-        for widget in (self.automatic, self.chosen, self.text):
-            self.layout_.addWidget(widget)
+        self.layout_.addWidget(self.automatic)
+        self.layout_.addLayout(row(self.local, self.port, None))
+        self.layout_.addWidget(self.chosen)
+        self.layout_.addWidget(self.text)
+        addresses = [parse_peer(node, self._network) for node in nodes]
+        if not nodes:
+            self.automatic.setChecked(True)
+        elif len(nodes) == 1 and addresses[0][0] == LOCALHOST:
+            self.port.setValue(addresses[0][1])
+            self.local.setChecked(True)
+        else:
+            self.text.setPlainText("\n".join(nodes))
+            self.chosen.setChecked(True)
         self.add_text(
             "Nodes must run with -blockfilterindex=1 -peerblockfilters=1, which are "
             "off by default. Public ones are very rare for now, so you may need "
@@ -398,7 +417,9 @@ class NodesDialog(Dialog):
 
     def accept(self) -> None:
         nodes = []
-        if self.chosen.isChecked():
+        if self.local.isChecked():
+            nodes = [f"{LOCALHOST}:{self.port.value()}"]
+        elif self.chosen.isChecked():
             nodes = self.text.toPlainText().replace(",", " ").split()
         try:
             for node in nodes:

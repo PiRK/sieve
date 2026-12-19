@@ -161,14 +161,15 @@ def _style_sheet(c: Colors) -> str:
         padding: 6px 10px;
     }}
 
-    QLineEdit, QPlainTextEdit, QComboBox, QDateEdit, QDoubleSpinBox {{
+    QLineEdit, QPlainTextEdit, QComboBox, QDateEdit, QSpinBox,
+    QDoubleSpinBox {{
         background: {c.card}; border: 1px solid {c.border}; border-radius: 6px;
         padding: 6px 8px; min-height: 20px; selection-background-color: {c.button};
         selection-color: white;
     }}
     QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDateEdit:focus,
-    QDoubleSpinBox:focus {{ border: 1px solid {c.accent}; }}
-    QLineEdit:disabled, QDateEdit:disabled {{ color: {c.muted}; }}
+    QSpinBox:focus, QDoubleSpinBox:focus {{ border: 1px solid {c.accent}; }}
+    QLineEdit:disabled, QDateEdit:disabled, QSpinBox:disabled {{ color: {c.muted}; }}
     QComboBox::drop-down, QDateEdit::drop-down {{ border: none; width: 26px; }}
     QComboBox::down-arrow, QDateEdit::down-arrow {{
         image: url("{images}/arrow.svg"); width: 12px; height: 12px;
