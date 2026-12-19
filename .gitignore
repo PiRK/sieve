@@ -1,9 +1,38 @@
+# Python
 __pycache__/
+*.py[cod]
 *.egg-info/
+.venv/
+venv/
+/build/
+/dist/
+
+# Tools
+.coverage
+htmlcov/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
-.venv/
-/build/
-/dist/
+
+# Editors and systems
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Built by the scripts in contrib
 /src/sieve/_lib/
+
+# Wallets and what comes with them. Never publish these
+*.sieve
+*.sieve.lock
+*.sieve-journal
+*.chain
+*.chain.lock
+*.chain-journal
+*.peers
+*.peers.lock
+*.peers-journal
+/gui.ini
