@@ -266,10 +266,8 @@ class MainWindow(QMainWindow):
         self.show_page(self.history)
 
     def show_address_row(self, address: str) -> None:
-        self.addresses.filter.setCurrentIndex(0)
-        self.addresses.search.clear()
         self.show_page(self.addresses)
-        self.addresses.table.select(address)
+        self.addresses.show_address(address)
 
     def _find(self) -> None:
         page = self._stack.currentWidget()

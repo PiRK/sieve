@@ -213,17 +213,33 @@ def test_explorer(window, monkeypatch):
 def test_addresses(window, monkeypatch):
     page, table = window.addresses, window.addresses.table
     window.show_page(page)
-    first = table.visible_rows()[0]
-    assert (first.key_path.chain, first.key_path.index) == (0, 0)
     counts = []
     for i in range(len(page.FILTERS)):
         page.filter.setCurrentIndex(i)
         counts.append(table.count())
-    total, with_coins, used, unused, receiving, change = counts
-    assert total == used + unused == receiving + change
+    total, with_coins, unused, receiving, change = counts
+    assert total == with_coins + unused == receiving + change
     # One of those that received something was spent, and there is the change
-    assert (with_coins, used) == (3, 4)
+    assert with_coins == 3
     page.filter.setCurrentIndex(0)
+
+    # The one that was spent is hidden, unless we want to see it
+    retired = next(a for a in window.wallet.addresses() if a.tx_count and not a.sats)
+    assert retired not in table.visible_rows()
+    assert page.show_retired.text() == "Show retired (1)"
+    page.show_retired.setChecked(True)
+    assert table.count() == total + 1
+    page.show_retired.setChecked(False)
+    assert table.count() == total
+    page.search.setText(retired.address)
+    assert table.visible_rows() == [retired]
+    page.search.clear()
+    assert table.count() == total
+    window.show_address_row(retired.address)
+    assert page.show_retired.isChecked() and table.current_row() == retired
+    first = table.visible_rows()[0]
+    assert first == retired
+    assert (first.key_path.chain, first.key_path.index) == (0, 0)
 
     table.selectRow(0)
     choose(table, "Copy address")

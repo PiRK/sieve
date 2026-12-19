@@ -316,6 +316,10 @@ class HistoryPage(TablePage[HistoryRow]):
 # Addresses
 
 
+def _is_retired(address: AddressInfo) -> bool:
+    return address.tx_count > 0 and not address.sats
+
+
 class AddressesPage(TablePage[AddressInfo]):
     title = "Addresses"
     icon_name = "addresses"
@@ -325,7 +329,6 @@ class AddressesPage(TablePage[AddressInfo]):
     FILTERS: tuple[tuple[str, Callable[[AddressInfo], bool]], ...] = (
         ("All addresses", lambda _: True),
         ("With coins", lambda a: a.sats > 0),
-        ("Used", lambda a: a.tx_count > 0),
         ("Not used", lambda a: a.tx_count == 0),
         ("Receiving", lambda a: a.key_path.chain == RECEIVE),
         ("Change", lambda a: a.key_path.chain != RECEIVE),
@@ -336,8 +339,14 @@ class AddressesPage(TablePage[AddressInfo]):
         self.filter = QComboBox()
         self.filter.addItems([name for name, _ in self.FILTERS])
         self.filter.setAccessibleName("Addresses to show")
-        self.filter.currentIndexChanged.connect(self._change_filter)
+        self.show_retired = QCheckBox()
+        self.show_retired.setToolTip("Addresses that were used, and have no coins left")
+        self.show_retired.hide()
+        self.filter.currentIndexChanged.connect(self._update_filter)
+        self.show_retired.toggled.connect(self._update_filter)
         self.toolbar.insertWidget(1, self.filter)
+        self.toolbar.insertWidget(2, self.show_retired)
+        self._update_filter()
 
     def columns(self) -> Sequence[Column[AddressInfo]]:
         return [
@@ -412,13 +421,34 @@ class AddressesPage(TablePage[AddressInfo]):
         self.window_.show_address(item.address)
 
     def refresh(self) -> None:
-        self.set_rows(self.wallet.addresses())
+        addresses = self.wallet.addresses()
+        count = sum(_is_retired(a) for a in addresses)
+        self.show_retired.setText(f"Show retired ({count:,})")
+        self.show_retired.setVisible(count > 0)
+        self.set_rows(addresses)
 
     def summarize(self, rows: list[AddressInfo]) -> str:
         return f"{len(rows)} addresses, {format_xec(sum(a.sats for a in rows))}"
 
-    def _change_filter(self, index: int) -> None:
-        self.table.set_filter(self.FILTERS[index][1])
+    def show_address(self, address: str) -> None:
+        """Select an address, and change the filters if they hide it."""
+        self.filter.setCurrentIndex(0)
+        self.search.clear()
+        if not self.table.select(address):
+            self.show_retired.setChecked(True)
+            self.table.select(address)
+
+    def _filter(self, text: str) -> None:
+        self._update_filter()
+        super()._filter(text)
+
+    def _update_filter(self) -> None:
+        accept = self.FILTERS[self.filter.currentIndex()][1]
+        # A search must not say that nothing matches because of a hidden address
+        if self.show_retired.isChecked() or self.search.text().strip():
+            self.table.set_filter(accept)
+        else:
+            self.table.set_filter(lambda a: accept(a) and not _is_retired(a))
         self.update_summary()
 
     def _set_label(self, item: AddressInfo, text: str) -> None:
