@@ -129,7 +129,18 @@ When two filters both look right, the sync stops. This can happen when an input 
 reveal which address it spends, so a dishonest peer could use it to block the wallet.
 Use `--peer` with a node that you trust in this case.
 
-A node also sees which blocks are downloaded, and which transactions are sent.
+## Privacy
+
+When Sieve finds the nodes by itself, those that serve filters only give the headers and
+the filters. The blocks come from up to three ordinary nodes, chosen at random for each
+block, and the transactions are only sent to them. So no node sees all the blocks that
+are downloaded, which would help to guess the addresses of the wallet. They are only
+connected when they are needed.
+
+The nodes that serve filters are still used for this if no ordinary node can be reached,
+or if none of them has the block. With `--peer`, or the nodes chosen in the graphical
+interface, no other node is used: they see which blocks are downloaded, and which
+transactions are sent.
 
 ## Limitations
 

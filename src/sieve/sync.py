@@ -7,6 +7,11 @@
     shows who lies.
  3. Search our scripts in the filters, and download the blocks that match.
 
+The headers and the filters come from the same peers, so that we don't expect the
+filters of blocks that they have not received yet. The blocks come from other nodes if
+possible, called relays here. They are chosen at random for each block, so that nobody
+knows all those that we are interested in. Our transactions are sent to relays too.
+
 If all the peers lie, they can only hide transactions, by serving wrong filters. They
 can't invent any: transactions are only taken from blocks with a valid proof of work.
 """
@@ -16,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import logging
+import random
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -60,12 +66,25 @@ YIELD_INTERVAL = 50
 # How long to wait before asking again for the filters of a block, in seconds. A new
 # block takes some time to reach all the peers, and then to have its filter computed.
 FILTER_RETRY_DELAYS = (0.2, 0.5, 1, 2, 4)
+# The same for the block itself, before asking the peers that serve the filters
+BLOCK_RETRY_DELAYS = (0.2, 0.5, 1, 2, 4)
+# A peer that is later than this is not used for now, but it is not dropped until it has
+# been late for this long, in seconds
+MAX_LATENESS = 10 * 60
+# How long to wait before checking whether the late peers have the missing data
+LATE_CHECK_INTERVAL = 30
+
+# Look for relays when there are fewer, but not too often if none is found
+MIN_RELAYS = 2
+RELAY_SEARCH_INTERVAL = 60
 
 # How long to wait for a new block before checking that there is none, in seconds
 MAX_WAIT_FOR_BLOCK = 20 * 60
 
 # Called with a description, the number of blocks done and the total
 Progress = Callable[[str, int, int], None]
+# Returns new relays. The argument is the peers that are already connected.
+FindRelays = Callable[[Sequence[Peer]], Awaitable[list[Peer]]]
 
 
 class SyncError(Exception):
@@ -75,6 +94,10 @@ class SyncError(Exception):
 class NoPeers(SyncError):
     def __init__(self) -> None:
         super().__init__("no usable peer")
+
+
+class NotReady(SyncError):
+    """The peers don't have the data of a block yet. Try again later."""
 
 
 class FilterConflict(SyncError):
@@ -103,8 +126,15 @@ class Synchronizer:
         peers: Sequence[Peer],
         progress: Progress | None = None,
         lock_timeout: float | None = None,
+        find_relays: FindRelays | None = None,
     ):
+        # Those that serve filters
         self.peers = list(peers)
+        self._relays: list[Peer] = []
+        self._find_relays = find_relays
+        self._next_relay_search = 0.0
+        # The peers that miss something, and since when
+        self._late: dict[Peer, float] = {}
         # Those that lied. Don't connect to them again.
         self.liars: set[Address] = set()
         self._wallet = wallet
@@ -182,8 +212,11 @@ class Synchronizer:
         Also return after a while without any announcement, so that we check whether
         we missed something.
         """
+        # They are rarely needed, and others will be found the next time
+        await self._close_relays()
+        delay = LATE_CHECK_INTERVAL if self._late else MAX_WAIT_FOR_BLOCK
         with suppress(TimeoutError):
-            async with asyncio.timeout(MAX_WAIT_FOR_BLOCK):
+            async with asyncio.timeout(delay):
                 while self.peers and not await self._wait_for_any_peer():
                     pass
 
@@ -204,9 +237,14 @@ class Synchronizer:
         return None in results
 
     async def broadcast(self, tx: Transaction) -> int:
-        """Return the number of peers that received the transaction."""
+        """Return the number of nodes that received the transaction."""
+        return await self._send_to(await self._get_relays(), tx) or (
+            await self._send_to(self.peers, tx)
+        )
+
+    async def _send_to(self, peers: Sequence[Peer], tx: Transaction) -> int:
         count = 0
-        for peer in list(self.peers):
+        for peer in list(peers):
             try:
                 await peer.send_transaction(tx)
                 count += 1
@@ -215,28 +253,82 @@ class Synchronizer:
         return count
 
     async def close(self) -> None:
+        await self._close_relays()
         await asyncio.gather(*(peer.close() for peer in self.peers))
 
     # Peers
 
     async def _drop(self, peer: Peer, reason: PeerError) -> None:
+        if peer in self._relays:
+            log.info("%s", reason)
+            self._relays.remove(peer)
+            await peer.close()
+            return
         if peer not in self.peers:
             return
         log.warning("%s", reason)
         if isinstance(reason, FalseFilter):
             self.liars.add((peer.host, peer.port))
         self.peers.remove(peer)
+        self._late.pop(peer, None)
         await peer.close()
 
-    async def _ask_any(self, request: Callable[[Peer], Awaitable[T]]) -> T:
+    async def _ask_any(
+        self,
+        request: Callable[[Peer], Awaitable[T]],
+        peers: Sequence[Peer] | None = None,
+    ) -> T:
         """Return the answer of the first peer that gives a valid one."""
-        while self.peers:
-            peer = self.peers[0]
+        for peer in list(self.peers if peers is None else peers):
             try:
                 return await request(peer)
             except PeerError as e:
                 await self._drop(peer, e)
         raise NoPeers
+
+    async def _get_relays(self) -> list[Peer]:
+        """Return the relays, after looking for some if needed. There may be none."""
+        if (
+            self._find_relays is not None
+            and len(self._relays) < MIN_RELAYS
+            and time.monotonic() >= self._next_relay_search
+        ):
+            self._relays += await self._find_relays([*self.peers, *self._relays])
+            if len(self._relays) < MIN_RELAYS:
+                self._next_relay_search = time.monotonic() + RELAY_SEARCH_INTERVAL
+        return self._relays
+
+    async def _close_relays(self) -> None:
+        # One at a time, so that none is forgotten if this is cancelled
+        while self._relays:
+            await self._relays.pop().close()
+
+    async def _get_block(self, header: BlockHeader) -> Block:
+        """Download a block from a relay, or else from a peer that serves filters."""
+        for delay in BLOCK_RETRY_DELAYS:
+            relays = await self._get_relays()
+            if not relays:
+                break
+            for relay in random.sample(relays, len(relays)):
+                try:
+                    return await relay.get_block(header)
+                except NotAvailable as e:
+                    log.info("%s", e)
+                except PeerError as e:
+                    await self._drop(relay, e)
+            if self._relays:
+                # They may receive it a bit later than the peer that told us about it
+                await asyncio.sleep(delay)
+        for peer in list(self.peers):
+            try:
+                return await peer.get_block(header)
+            except NotAvailable:
+                self._late.setdefault(peer, time.monotonic())
+            except PeerError as e:
+                await self._drop(peer, e)
+        if not self.peers:
+            raise NoPeers
+        raise NotReady(f"no node has the block {hash_to_hex(header.hash)} yet")
 
     # Headers
 
@@ -533,6 +625,9 @@ class Synchronizer:
             for peer in list(self.peers):
                 try:
                     false_height = await self._compare_filters(peer, checkpoint, last)
+                except NotAvailable:
+                    # It is late, so it is compared the next time
+                    continue
                 except PeerError as e:
                     await self._drop(peer, e)
                     continue
@@ -603,15 +698,16 @@ class Synchronizer:
     ) -> list[tuple[bytes, bytes]]:
         """Return the filter headers and filters of blocks after the checkpoint.
 
-        All the peers must agree about them. The base is the filter header before them.
+        All the peers must agree about them, except the late ones: they are compared
+        with the stored filters later. The base is the filter header before them.
         """
         hashes = self._chain.block_hashes(heights[0], heights[-1])
-        base, filter_hashes = await self._agreed_filter_hashes(heights, hashes, base)
+        answer, peers = await self._agreed_filter_hashes(heights, hashes, base)
 
         async def request(peer: Peer) -> list[bytes]:
-            return await self._get_filters(peer, heights[0], hashes, filter_hashes)
+            return await self._get_filters(peer, heights[0], hashes, answer.hashes)
 
-        return _with_headers(await self._ask_any(request), base)
+        return _with_headers(await self._ask_any(request, peers), answer.prev_header)
 
     async def _get_proved_filters(
         self, heights: range, peer: Peer
@@ -635,7 +731,8 @@ class Synchronizer:
 
     async def _agreed_filter_hashes(
         self, heights: range, hashes: Sequence[bytes], base: bytes | None
-    ) -> tuple[bytes, list[bytes]]:
+    ) -> tuple[FilterHeaders, list[Peer]]:
+        """Return the filter hashes, and the peers that gave them."""
         peers = list(self.peers)
         results = await asyncio.gather(
             *(self._get_filter_headers(peer, heights[0], hashes) for peer in peers),
@@ -643,7 +740,9 @@ class Synchronizer:
         )
         answers: dict[Peer, FilterHeaders] = {}
         for peer, result in zip(peers, results, strict=True):
-            if isinstance(result, PeerError):
+            if isinstance(result, NotAvailable):
+                log.info("%s", result)
+            elif isinstance(result, PeerError):
                 await self._drop(peer, result)
             elif isinstance(result, BaseException):
                 raise result
@@ -654,7 +753,7 @@ class Synchronizer:
         while answers:
             first = next(iter(answers.values()))
             if all(answer == first for answer in answers.values()):
-                return first.prev_header, first.hashes
+                return first, list(answers)
             if any(a.prev_header != first.prev_header for a in answers.values()):
                 raise FilterConflict(
                     f"the peers disagree about the filters before block {heights[0]}: "
@@ -662,7 +761,11 @@ class Synchronizer:
                 )
             await self._resolve_conflict(heights, answers)
             answers = {p: a for p, a in answers.items() if p in self.peers}
-        raise NoPeers
+        if not self.peers:
+            raise NoPeers
+        raise NotReady(
+            f"the nodes don't have the filters up to block {heights[-1]} yet"
+        )
 
     async def _resolve_conflict(
         self, heights: range, answers: dict[Peer, FilterHeaders]
@@ -703,23 +806,34 @@ class Synchronizer:
                     break
                 except PeerError as e:
                     await self._drop(peer, e)
-        block = await self._ask_any(partial(Peer.get_block, header=header))
+        block = await self._get_block(header)
         return plausible_filters(block, filters)
 
     async def _get_filter_headers(
         self, peer: Peer, height: int, hashes: Sequence[bytes]
     ) -> FilterHeaders:
+        """Raise NotAvailable if the peer is late, but not for too long."""
+
         async def request() -> FilterHeaders:
             # Nodes disconnect us if we ask for the filter of a block that they don't
             # know, so check this first.
             await peer.get_header(hashes[-1])
             return await peer.get_filter_headers(height, hashes)
 
-        for delay in FILTER_RETRY_DELAYS:
+        # Only wait once for each peer, as there can be many requests
+        for delay in () if peer in self._late else FILTER_RETRY_DELAYS:
             with suppress(NotAvailable):
                 return await request()
             await asyncio.sleep(delay)
-        return await request()
+        try:
+            answer = await request()
+        except NotAvailable as e:
+            now = time.monotonic()
+            if now - self._late.setdefault(peer, now) > MAX_LATENESS:
+                raise PeerError(f"{peer} has been late for too long") from e
+            raise
+        self._late.pop(peer, None)
+        return answer
 
     async def _get_filters(
         self,
@@ -773,7 +887,7 @@ class Synchronizer:
                 # The peers agree about this filter, so there is no better one.
                 raise FilterConflict(f"block {height} has an invalid filter") from e
             header = self._chain.header(height)
-            yield height, await self._ask_any(partial(Peer.get_block, header=header))
+            yield height, await self._get_block(header)
 
     async def _scan_blocks(self, scripts: list[bytes], first: int, last: int) -> None:
         """Search scripts in a range of blocks. Stop early if there are new ones."""

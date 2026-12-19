@@ -187,7 +187,12 @@ class Backend(QObject):
             lambda: self._set_status(Status(State.SEARCHING)),
         )
         self._synchronizer = Synchronizer(
-            self._wallet, chain, [], self._on_progress, lock_timeout=None
+            self._wallet,
+            chain,
+            [],
+            self._on_progress,
+            lock_timeout=None,
+            find_relays=source.connect_relays,
         )
         delay = MIN_RETRY_DELAY
         try:

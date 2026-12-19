@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import os
+import random
 import time
 from collections.abc import Callable, Collection, Iterable, Sequence
 from pathlib import Path
 
 from .database import Database
 from .discovery import Address, SearchResult, find_peers, resolve_seeds
-from .p2p import Peer
+from .p2p import NODE_NETWORK, Peer
 from .params import Network
 
 # Enough to notice a peer that lies about filters
 WANTED_PEERS = 3
+# Ordinary nodes, see PeerSource.connect_relays
+WANTED_RELAYS = 3
 
 # The nodes that fail this many times in a row are forgotten
 MAX_FAILURES = 10
@@ -187,6 +190,28 @@ class PeerSource:
         self.last_result = SearchResult(peers + result.peers, tried, reachable)
         self._save()
         return self.last_result.peers
+
+    async def connect_relays(self, current: Sequence[Peer] = ()) -> list[Peer]:
+        """Return some ordinary nodes, to get blocks and to send transactions.
+
+        The nodes that serve filters don't need to know which blocks we are interested
+        in. But if the user chose the nodes, no other is used.
+        """
+        if self._chosen:
+            return []
+        connected = {(p.host, p.port) for p in current}
+        seeds = await resolve_seeds(self._network)
+        random.shuffle(seeds)
+        result = await find_peers(
+            seeds,
+            self._network,
+            WANTED_RELAYS,
+            ask_others=False,
+            exclude=self._book.banned() | self._liars | connected,
+            services=NODE_NETWORK,
+            others=connected,
+        )
+        return result.peers
 
     def _save(self, tried: Iterable[Address] = ()) -> None:
         good = {(p.host, p.port) for p in self.last_result.peers}

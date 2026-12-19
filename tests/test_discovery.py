@@ -245,6 +245,36 @@ def test_dead_peers_are_forgotten(tmp_path, network, clock):
         assert book.candidates() == [("5.0.0.1", 8333)]
 
 
+def test_relays(tmp_path, network):
+    """Ordinary nodes, that are not the ones that serve filters"""
+    network.nodes = {f"5.{i}.0.1": (NODE_NETWORK, []) for i in range(3)} | {
+        "6.0.0.1": (FILTERS, []),
+        # Run by the same person as the one that serves filters, maybe
+        "6.0.0.2": (NODE_NETWORK, []),
+        "7.0.0.1": (NODE_NETWORK, []),
+        # It does not have the old blocks
+        "8.0.0.1": (1 << 10, []),
+    }
+    network.seeds = list(network.nodes)
+    current = [FakePeer("6.0.0.1", 8333, MAINNET)]
+
+    def connect(chosen=()):
+        source = PeerSource(MAINNET, book, chosen)
+        return {p.host for p in asyncio.run(source.connect_relays(current))}
+
+    with closing(PeerBook.open(tmp_path, MAINNET)) as book:
+        book.ban([("7.0.0.1", 8333)])
+        for _ in range(10):
+            assert connect() == {"5.0.0.1", "5.1.0.1", "5.2.0.1"}
+        del network.nodes["5.0.0.1"]
+        assert connect() == {"6.0.0.2", "5.1.0.1", "5.2.0.1"}
+        # They are not remembered, as they don't serve filters
+        assert book.candidates() == []
+        network.log.clear()
+        assert connect([("6.0.0.1", 8333)]) == set()
+        assert network.log == []
+
+
 def test_only_liars(tmp_path, network):
     with closing(PeerBook.open(tmp_path, MAINNET)) as book:
         source = PeerSource(MAINNET, book, [("5.0.0.1", 8333), ("5.1.0.1", 8333)])

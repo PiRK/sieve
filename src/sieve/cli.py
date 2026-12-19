@@ -28,7 +28,7 @@ from .params import NETWORKS, Network
 from .paths import default_data_dir
 from .peers import PeerBook, PeerSource
 from .serialize import hash_to_hex
-from .sync import NoPeers, SyncError, Synchronizer
+from .sync import NoPeers, NotReady, SyncError, Synchronizer
 from .text import (
     InputError,
     format_birthday,
@@ -130,7 +130,9 @@ async def open_synchronizer(
         open_source(args, wallet.network) as source,
     ):
         peers = await connect(source)
-        synchronizer = Synchronizer(wallet, chain, peers, show_progress, lock_timeout)
+        synchronizer = Synchronizer(
+            wallet, chain, peers, show_progress, lock_timeout, source.connect_relays
+        )
         try:
             yield synchronizer, source
         finally:
@@ -417,7 +419,7 @@ async def watch(wallet: Wallet, synchronizer: Synchronizer, source: PeerSource) 
                     height = wallet.tip_height
                     print(f"Block height: {height}", flush=True)
                 current = {entry.txid: entry for entry in wallet.history()}
-        except NoPeers:
+        except (NoPeers, NotReady):
             continue
         delay = 1
         for txid, entry in current.items():
@@ -451,7 +453,7 @@ def cmd_send(args: argparse.Namespace) -> None:
             with wallet.store.transaction():
                 wallet.add_unconfirmed_tx(tx)
             count = await synchronizer.broadcast(tx)
-            print(f"Sent to {count} peers: {hash_to_hex(tx.txid)}")
+            print(f"Sent to {count} nodes: {hash_to_hex(tx.txid)}")
 
     asyncio.run(run())
 

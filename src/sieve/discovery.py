@@ -33,7 +33,7 @@ Address = tuple[str, int]
 
 @dataclass
 class SearchResult:
-    """The peers that serve filters are connected. The caller must close them."""
+    """The peers that were chosen are connected. The caller must close them."""
 
     peers: list[Peer] = field(default_factory=list)
     tried: int = 0
@@ -62,11 +62,15 @@ async def find_peers(
     wanted: int | None = None,
     ask_others: bool = True,
     exclude: Set[Address] = frozenset(),
+    services: int = REQUIRED_SERVICES,
+    others: Iterable[Address] = (),
 ) -> SearchResult:
-    """Connect to nodes until enough of them serve block filters.
+    """Connect to nodes until enough of them have these services.
 
-    Try these addresses, and the ones that the nodes give if ask_others is set.
+    Try these addresses, and the ones that the nodes give if ask_others is set. Prefer
+    the nodes that are not in the same network range as the others.
     """
+    other_groups = {_group(*address) for address in others}
     known = [a for a in dict.fromkeys(addresses) if a not in exclude]
     seen = {*known, *exclude}
     if ask_others:
@@ -92,7 +96,7 @@ async def find_peers(
                 queue = queues[0] or queues[1]
                 peer = Peer(*queue.popleft(), network)
                 ask = ask_others and sources < MAX_SOURCES
-                tasks.add(asyncio.create_task(_try(peer, network, ask)))
+                tasks.add(asyncio.create_task(_try(peer, network, ask, services)))
                 result.tried += 1
             if not tasks:
                 break
@@ -108,9 +112,9 @@ async def find_peers(
                 new = _choose(found, network, seen)
                 seen.update(new)
                 found_queue.extend(new)
-                if not _serves_filters(peer.services):
+                if not _has_services(peer.services, services):
                     continue
-                groups = {_group(p.host, p.port) for p in result.peers}
+                groups = {_group(p.host, p.port) for p in result.peers} | other_groups
                 if wanted is None or _group(peer.host, peer.port) not in groups:
                     result.peers.append(peer)
                 else:
@@ -135,7 +139,7 @@ async def find_peers(
 
 
 async def _try(
-    peer: Peer, network: Network, ask: bool
+    peer: Peer, network: Network, ask: bool, services: int
 ) -> tuple[Peer, list[NodeAddress]]:
     """Connect, and only stay connected if this peer is useful."""
     useful = False
@@ -149,15 +153,15 @@ async def _try(
                 found = await peer.get_addresses()
             except PeerError as e:
                 log.info("%s", e)
-        useful = _serves_filters(peer.services)
+        useful = _has_services(peer.services, services)
         return peer, found
     finally:
         if not useful:
             await peer.close()
 
 
-def _serves_filters(services: int) -> bool:
-    return services & REQUIRED_SERVICES == REQUIRED_SERVICES
+def _has_services(services: int, wanted: int) -> bool:
+    return services & wanted == wanted
 
 
 def _choose(
@@ -167,7 +171,7 @@ def _choose(
     useful = {
         (a.host, a.port)
         for a in found
-        if _serves_filters(a.services)
+        if _has_services(a.services, REQUIRED_SERVICES)
         and not a.services & FOREIGN_SERVICES
         # Don't let others make us connect to the devices of the local network
         and (ipaddress.ip_address(a.host).is_global or network.allow_local_peers)

@@ -32,7 +32,7 @@ from sieve.primitives import BlockHeader, Transaction, TxOutput
 from sieve.script import encode_address, p2pkh_script
 from sieve.serialize import hash256, hash_from_hex, hash_to_hex, ser_vector
 from sieve.store import StoreError
-from sieve.sync import FilterConflict, SyncError, Synchronizer
+from sieve.sync import FilterConflict, NotReady, SyncError, Synchronizer
 from sieve.wallet import Wallet
 
 BITCOIND = os.environ.get("BITCOIND")
@@ -795,9 +795,17 @@ def test_late_peer(node, wallet, tmp_path, monkeypatch):
         assert run_sync(wallet, node, other) == 2
         timer.join()
 
-        # But it is if it never receives it
+        # Even if it takes longer, in which case the others are enough for now
         monkeypatch.setattr("sieve.sync.FILTER_RETRY_DELAYS", (0.1,))
         node.generate(1)
+        for nodes in ((node, other), (other, node)):
+            node.rpc("sendtoaddress", wallet.address(), 10)
+            node.generate(1)
+            assert run_sync(wallet, *nodes) == 2
+            assert wallet.tip_height == node.rpc("getblockcount")
+        assert wallet.balance().confirmed == 20 * SATS
+        # But it is if it never receives it
+        monkeypatch.setattr("sieve.sync.MAX_LATENESS", -1)
         assert run_sync(wallet, node, other) == 1
     finally:
         other.stop()
@@ -817,6 +825,151 @@ def test_filter_index_is_late(node, wallet):
 
     assert run_sync(wallet, node, peer_class=IndexingPeer) == 1
     assert failures == 0
+
+
+def test_all_filters_are_late(node, wallet, monkeypatch):
+    """The only peer is kept, and asked again soon"""
+    monkeypatch.setattr("sieve.sync.FILTER_RETRY_DELAYS", (0.01,))
+    monkeypatch.setattr("sieve.sync.LATE_CHECK_INTERVAL", 0.05)
+
+    class IndexingPeer(Peer):
+        is_ready = False
+
+        async def get_filter_headers(self, start_height, block_hashes):
+            if not self.is_ready:
+                raise NotAvailable("not indexed yet")
+            return await super().get_filter_headers(start_height, block_hashes)
+
+    async def run():
+        peer = IndexingPeer("127.0.0.1", node.port, REGTEST)
+        await peer.connect()
+        with closing(open_chain(wallet)) as chain:
+            synchronizer = Synchronizer(wallet, chain, [peer])
+            try:
+                with pytest.raises(NotReady, match="don't have the filters"):
+                    await synchronizer.sync()
+                assert synchronizer.peers == [peer] and not synchronizer.liars
+                await asyncio.wait_for(synchronizer.wait_for_block(), 5)
+                peer.is_ready = True
+                await synchronizer.sync()
+                assert wallet.tip_height == node.rpc("getblockcount")
+                # There is no need to hurry anymore
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(synchronizer.wait_for_block(), 0.5)
+            finally:
+                await synchronizer.close()
+
+    asyncio.run(run())
+
+
+def test_relays(node, wallet, monkeypatch):
+    """The peers that serve filters don't know our blocks and transactions"""
+    monkeypatch.setattr("sieve.sync.BLOCK_RETRY_DELAYS", (0.01, 0.01))
+    asked = []
+
+    class RecordingPeer(Peer):
+        name = "filters"
+        error = None
+
+        async def get_block(self, header):
+            asked.append(self.name)
+            if self.error:
+                raise self.error
+            return await super().get_block(header)
+
+        async def send_transaction(self, tx):
+            asked.append(self.name)
+            if self.error:
+                raise self.error
+            await super().send_transaction(tx)
+
+    async def connect(name):
+        peer = RecordingPeer("127.0.0.1", node.port, REGTEST)
+        peer.name = name
+        await peer.connect()
+        return peer
+
+    def receive():
+        asked.clear()
+        node.rpc("sendtoaddress", wallet.address(), 1000)
+        node.generate(1)
+
+    async def run():
+        relays = []
+        searches = 0
+
+        async def find_relays(current):
+            nonlocal searches
+            searches += 1
+            assert peer in current
+            relays[:] = [await connect("relay") for _ in range(2)]
+            return list(relays)
+
+        peer = await connect("filters")
+        with closing(open_chain(wallet)) as chain:
+            synchronizer = Synchronizer(wallet, chain, [peer], find_relays=find_relays)
+            try:
+                # They are only connected when they are needed
+                await synchronizer.sync()
+                assert (asked, searches) == ([], 0)
+                receive()
+                await synchronizer.sync()
+                assert (asked, searches) == (["relay"], 1)
+                assert wallet.balance().confirmed == 1000 * SATS
+                asked.clear()
+                tx = wallet.sign(wallet.build_payment(wallet.address(), 10000), "pw")
+                assert await synchronizer.broadcast(tx) == 2
+                assert (asked, searches) == (["relay"] * 2, 1)
+                wait_for_mempool(node, tx.txid)
+
+                # Those that don't have a block yet are kept
+                receive()
+                for relay in relays:
+                    relay.error = NotAvailable("no such block")
+                await synchronizer.sync()
+                assert asked == ["relay"] * 4 + ["filters"]
+                assert (searches, synchronizer._relays) == (1, relays)
+
+                # Nobody has it: no peer is dropped, and it is found later
+                receive()
+                peer.error = NotAvailable("no such block")
+                with pytest.raises(NotReady, match="no node has the block"):
+                    await synchronizer.sync()
+                assert synchronizer.peers == [peer]
+                peer.error = None
+                for relay in relays:
+                    relay.error = None
+                await synchronizer.sync()
+                assert asked[-1] == "relay"
+                assert wallet.tip_height == node.rpc("getblockcount")
+
+                # The ones that fail are replaced
+                receive()
+                old = list(relays)
+                for relay in old:
+                    relay.error = PeerError("broken")
+                await synchronizer.sync()
+                assert asked == ["relay"] * 3 and searches == 2
+                assert not set(old) & set(synchronizer._relays)
+
+                # They are closed when we wait for blocks
+                await asyncio.wait_for(synchronizer.wait_for_block(), 5)
+                assert synchronizer._relays == []
+                assert all(relay._writer is None for relay in relays)
+
+                # Without any of them, the peer is used
+                async def find_nothing(_):
+                    return []
+
+                synchronizer._find_relays = find_nothing
+                receive()
+                await synchronizer.sync()
+                assert asked == ["filters"]
+                assert await synchronizer.broadcast(tx) == 1
+            finally:
+                await synchronizer.close()
+
+    asyncio.run(run())
 
 
 def test_missing_data_fails_quickly(node):
