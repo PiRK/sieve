@@ -15,7 +15,11 @@ Python 3.11 or later is needed, and the source code of Bitcoin ABC to build
 libsecp256k1 with eCash's Schnorr signatures:
 
     contrib/build_libsecp256k1.sh /path/to/bitcoin-abc
+    contrib/build_libgcs.sh
     pip install -e .[gui]
+
+The second script builds a small library that searches the block filters. It is optional,
+but restoring a wallet takes minutes instead of seconds without it.
 
 Without `[gui]`, only the command line is installed.
 
@@ -92,7 +96,7 @@ there. To search older blocks later:
 The filters of older blocks are much larger, mostly those of 2016 and 2017. Going back
 to August 2017 needs about 300 MB, and going back to September 2013 about 2.4 GB. They
 are only downloaded once, for all your wallets. Searching all the blocks since 2013 takes
-more than 20 minutes. If it is interrupted, it continues at the next sync.
+several minutes. If it is interrupted, it continues at the next sync.
 
 BIP39 seed phrases were created in September 2013, so there is nothing to find before.
 

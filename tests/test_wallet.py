@@ -31,7 +31,13 @@ from sieve.text import (
     format_payment_request,
     parse_payment_request,
 )
-from sieve.wallet import DUST_SATS, GAP_LIMIT, PaymentError, Wallet
+from sieve.wallet import (
+    DUST_SATS,
+    GAP_LIMIT,
+    SEARCH_AHEAD,
+    PaymentError,
+    Wallet,
+)
 
 PHRASE = "abandon " * 11 + "about"
 OTHER_SCRIPT = p2pkh_script(b"\x02" * 33)
@@ -177,11 +183,11 @@ def test_gap_limit(wallet):
     def count(chain):
         return sum(c == chain for _, c, _, _ in wallet.store.scripts())
 
-    assert count(0) == count(1) == 2 * GAP_LIMIT
+    assert count(0) == count(1) == SEARCH_AHEAD
     for index in (5, 25, 45):
         fund(wallet, 1000, script=my_script(wallet, 0, index))
         assert count(0) >= index + 1 + GAP_LIMIT
-    assert count(1) == 2 * GAP_LIMIT
+    assert count(1) == SEARCH_AHEAD
 
 
 def test_payment_with_change(wallet):
@@ -506,7 +512,9 @@ def test_address_list_and_details(wallet):
     tx = wallet.sign(wallet.build_payment(OTHER_ADDRESS, 5200), "pw")
     wallet.add_unconfirmed_tx(tx)
     infos = wallet.addresses()
-    assert len(infos) == 80
+    # The used one, and the next ones that are not used
+    assert len(infos) == 1 + 2 * GAP_LIMIT
+    assert len(wallet._paths) == 2 * SEARCH_AHEAD
     receive, change = infos[0], infos[40]
     assert (receive.tx_count, receive.sats) == (3, 0)
     assert infos[1].tx_count == 0

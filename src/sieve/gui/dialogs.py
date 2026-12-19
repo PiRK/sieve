@@ -488,7 +488,7 @@ class RescanDialog(Dialog):
         self.picker = BirthdayPicker(window.wallet.network)
         self.layout_.addWidget(self.picker)
         self.add_text(
-            "All the blocks since then are searched again. This can take more than 20 "
+            "All the blocks since then are searched again. This can take several "
             "minutes, and continues the next time if you close the program.",
             "muted",
         )

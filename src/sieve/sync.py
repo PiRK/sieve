@@ -27,7 +27,7 @@ from typing import TypeVar
 from .chain import ChainStore
 from .discovery import Address
 from .evidence import plausible_filters
-from .gcs import filter_header, match_any
+from .gcs import ScriptMatcher, filter_header
 from .p2p import (
     MAX_FILTERS,
     MAX_HEADERS,
@@ -761,12 +761,13 @@ class Synchronizer:
         rows = list(self._chain.filters(first, last))
         if len(rows) != last - first + 1:
             raise SyncError(f"some filters are missing from {self._chain.path}")
+        matcher = ScriptMatcher(scripts)
         for height, block_hash, filter_ in rows:
             # This takes a while, so allow to cancel it
             if height % YIELD_INTERVAL == 0:
                 await asyncio.sleep(0)
             try:
-                if not match_any(filter_, block_hash, scripts):
+                if not matcher.match(filter_, block_hash):
                     continue
             except DeserializationError as e:
                 # The peers agree about this filter, so there is no better one.

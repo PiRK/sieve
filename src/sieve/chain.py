@@ -48,8 +48,13 @@ class ChainStore(Database):
 
     def header_range(self) -> tuple[int, int] | None:
         """The heights of the first and last headers."""
+        return self._range("headers")
+
+    def _range(self, table: str) -> tuple[int, int] | None:
+        # With both in the same SELECT, SQLite reads the whole table
         first, last = self._db.execute(
-            "SELECT MIN(height), MAX(height) FROM headers"
+            f"SELECT (SELECT MIN(height) FROM {table}),"
+            f" (SELECT MAX(height) FROM {table})"
         ).fetchone()
         return None if first is None else (first, last)
 
@@ -96,10 +101,7 @@ class ChainStore(Database):
 
     def filter_range(self) -> tuple[int, int] | None:
         """The heights of the first and last filters."""
-        first, last = self._db.execute(
-            "SELECT MIN(height), MAX(height) FROM filters"
-        ).fetchone()
-        return None if first is None else (first, last)
+        return self._range("filters")
 
     def block_states(self, first: int, last: int) -> list[tuple[bytes, bytes | None]]:
         """The block hashes and the filter headers, when there is a filter.

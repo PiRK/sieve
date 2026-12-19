@@ -44,6 +44,9 @@ CHANGE = 1
 # Number of consecutive unused addresses to watch. Coins received past a longer gap
 # won't be found when the wallet is restored from its seed phrase.
 GAP_LIMIT = 20
+# When there are not enough unused addresses, add some until there are this many. The
+# past blocks have to be searched again for the new ones, so it must not happen often.
+SEARCH_AHEAD = 100
 
 COINBASE_MATURITY = 100
 
@@ -293,7 +296,10 @@ class Wallet:
         return decode_address(self.network.address_prefix, address) in self._paths
 
     def addresses(self) -> list[AddressInfo]:
-        """All our addresses, in the order in which they are used."""
+        """Our addresses, in the order in which they are used.
+
+        We search more of them than what is useful to show.
+        """
         txs: dict[bytes, set[bytes]] = {script: set() for script in self._paths}
         for txid, entry in self._txs.items():
             for script in self._our_scripts(entry.tx):
@@ -311,6 +317,7 @@ class Wallet:
             for script, path in sorted(
                 self._paths.items(), key=lambda item: (item[1].chain, item[1].index)
             )
+            if path.index < self._first_unused[path.chain] + GAP_LIMIT
         ]
 
     def _our_scripts(self, tx: Transaction) -> set[bytes]:
@@ -375,9 +382,7 @@ class Wallet:
             unused = count - self._first_unused[chain]
             if unused >= GAP_LIMIT:
                 continue
-            # New addresses have to be searched in all the past blocks, so add many
-            # at once instead of one after each payment.
-            for index in range(count, count - unused + 2 * GAP_LIMIT):
+            for index in range(count, count - unused + SEARCH_AHEAD):
                 script = p2pkh_script(self._chain_keys[chain].child(index).pubkey)
                 self.store.add_script(script, chain, index)
                 self._paths[script] = KeyPath(chain, index)

@@ -1,15 +1,22 @@
 """Tests of the protocol code with known vectors."""
 
 import json
+import random
 import time
 from pathlib import Path
 
 import pytest
 from mnemonic import Mnemonic
 
-from sieve import secp256k1
+from sieve import gcs, secp256k1
 from sieve.evidence import block_scripts, plausible_filters, revealed_script
-from sieve.gcs import build_filter, filter_header, match_all, match_any, siphash
+from sieve.gcs import (
+    ScriptMatcher,
+    build_filter,
+    filter_header,
+    match_all,
+    siphash,
+)
 from sieve.keys import (
     COMMON_ACCOUNT_PATHS,
     HARDENED,
@@ -82,8 +89,21 @@ def test_siphash():
     assert siphash(k0, k1, bytes(range(15))) == 0xA129CA6149BE45E5
 
 
+@pytest.fixture(params=["c", "python"])
+def library(request, monkeypatch):
+    """Use the C library, or what replaces it when it was not built."""
+    if request.param == "python":
+        monkeypatch.setattr(gcs, "_lib", None)
+    elif gcs._lib is None:
+        pytest.skip("contrib/build_libgcs.sh was not run")
+
+
+def match_any(filter_, block_hash, scripts):
+    return ScriptMatcher(scripts).match(filter_, block_hash)
+
+
 @pytest.mark.parametrize("vector", BLOCK_FILTERS, ids=lambda v: v[-1] or str(v[0]))
-def test_block_filters(vector):
+def test_block_filters(vector, library):
     _, hash_, block_hex, spent_scripts, prev_header, filter_, header, _ = vector
     filter_ = bytes.fromhex(filter_)
     block = Block.from_bytes(bytes.fromhex(block_hex))
@@ -111,6 +131,39 @@ def test_block_filters(vector):
             # A hash above all the values makes it read until the end
             for i in range(10_000):
                 match_any(filter_[:-3], block.header.hash, [i.to_bytes(4)])
+
+
+def test_matches_are_the_same(monkeypatch):
+    """The C library must find the same blocks as the Python code."""
+    if gcs._lib is None:
+        pytest.skip("contrib/build_libgcs.sh was not run")
+    rng = random.Random(1)
+
+    def result(*args):
+        try:
+            return match_any(*args)
+        except DeserializationError as e:
+            return str(e)
+
+    cases = []
+    for _ in range(1000):
+        block_hash = rng.randbytes(32)
+        scripts = [rng.randbytes(rng.randrange(40)) for _ in range(rng.randrange(30))]
+        filter_ = build_filter(block_hash, scripts)
+        data = bytearray(filter_)
+        kind = rng.randrange(3)
+        if kind == 1:
+            data[rng.randrange(len(data))] ^= 1 << rng.randrange(8)
+        elif kind == 2:
+            del data[rng.randrange(len(data)) :]
+        wanted = [rng.randbytes(25) for _ in range(rng.randrange(5))]
+        wanted += rng.sample(scripts, min(len(scripts), rng.randrange(3)))
+        cases.append((bytes(data), block_hash, wanted))
+    fast = [result(*case) for case in cases]
+    monkeypatch.setattr(gcs, "_lib", None)
+    assert fast == [result(*case) for case in cases]
+    # All the outcomes were tested
+    assert {True, False} < set(fast) and len(set(fast)) > 2
 
 
 def test_merkle_root_rejects_duplicates():
@@ -368,9 +421,9 @@ def test_signature_hash_commits_to_everything():
     assert len(hashes) == 5
 
 
-def test_match_speed():
-    """A rescan must stay usable: 50 addresses in 150000 blocks takes 5 minutes at
-    2 ms per block."""
+def test_match_speed(monkeypatch):
+    """A rescan must stay usable, even without the C library."""
+    monkeypatch.setattr(gcs, "_lib", None)
     filter_ = bytes.fromhex(max((v[5] for v in BLOCK_FILTERS), key=len))
     scripts = [p2pkh_script(i.to_bytes(33)) for i in range(50)]
     start = time.perf_counter()
